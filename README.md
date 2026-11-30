@@ -101,7 +101,7 @@ Built for modern infrastructure:
 - **Kubernetes-native health probes**: Startup, liveness, and readiness endpoints
 - **Environment variable configuration**: Easy integration with ConfigMaps and Secrets
 - **Horizontal scaling**: Redis-backed session sharing for multi-instance deployments
-- **Graceful shutdown**: Proper SIGTERM handling for zero-downtime deployments
+- **Graceful shutdown**: Configurable drain on SIGTERM — active calls finish, new calls rejected, zero-downtime rollouts
 
 ### Production-Grade Observability
 
@@ -152,7 +152,7 @@ Full compatibility with rtpengine NG protocol:
 - **Codec Support**: G.711 (PCMU/PCMA) transcoding built-in; Opus, G.729, AMR available via CGO build tags (`-tags opus`, `-tags g729`, `-tags amr`) linking libopus, bcg729, opencore-amrnb respectively
 - **T.38 Fax Gateway**: Full UDPTL relay with IFP packet parsing, redundancy, SDP parsing/generation, session lifecycle management, and UDP socket forwarding
 - **Direction-Based Interface Selection**: Named network interfaces with separate bind/advertise IPs — SIP proxy sends `direction` array to select internal vs external media addresses
-- **SIPREC**: RFC 7865/7866 metadata parsing and session structures (recording output wired via media relay)
+- **SIPREC**: RFC 7865/7866 compliant — subscribe request/answer/unsubscribe commands for forking media to an external SRS, plus local file recording via media relay
 - **Multi-Stream**: Video and additional media streams supported via per-session `StreamPair` entries, each with independent relay
 
 ### Call Recording
@@ -804,7 +804,7 @@ Karl is a full-featured rtpengine replacement. See the detailed [ROADMAP.md](./R
 - [x] CLI tool: `karl-ctl` for session management, stats, recording, health
 
 ### Phase 4: Operational Maturity ✅ Complete
-- [x] 1300+ tests with race detection, zero failures
+- [x] 1350+ tests with race detection, zero failures
 - [x] Panic recovery in relay goroutines
 - [x] Resource leak protection (port cleanup on error, MaxSessions enforcement)
 - [x] Security: rate limiting, API auth, DoS protection, circuit breakers
@@ -812,7 +812,7 @@ Karl is a full-featured rtpengine replacement. See the detailed [ROADMAP.md](./R
 
 ### Phase 5: Testing & Validation (Ongoing)
 - [x] Unit tests and integration tests for media relay (offer→answer→RTP flow→delete)
-- [ ] Integration tests with live SIP proxies (OpenSIPS, Kamailio)
+- [x] Integration tests with live SIP proxies (OpenSIPS via Docker e2e suite)
 - [ ] Chaos testing, sustained load testing
 
 ---
