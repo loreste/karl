@@ -17,7 +17,7 @@ resources:
 labels:
   - pairs:
       app.kubernetes.io/name: karl
-      app.kubernetes.io/version: "0.5.0"
+      app.kubernetes.io/version: "0.6.0"
       app.kubernetes.io/managed-by: kustomize
 
 images:

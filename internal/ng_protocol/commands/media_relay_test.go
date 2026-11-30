@@ -281,10 +281,11 @@ func TestMediaRelayPortLatching(t *testing.T) {
 	callerConn, _ := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
 	defer callerConn.Close()
 
-	// Send a packet from caller → karl (this should latch the caller's real address)
+	// Send a packet from caller → calleeLegPort → karl (this should latch the caller's real address)
+	calleeLegPort := answerResp.Streams[0].LocalPort
 	pkt := buildRTPPacket(1, 160, 0x11111111, []byte{0xFF})
-	karlAddr, _ := net.ResolveUDPAddr("udp", fmt.Sprintf("127.0.0.1:%d", callerLegPort))
-	callerConn.WriteToUDP(pkt, karlAddr)
+	karlCalleeAddr, _ := net.ResolveUDPAddr("udp", fmt.Sprintf("127.0.0.1:%d", calleeLegPort))
+	callerConn.WriteToUDP(pkt, karlCalleeAddr)
 
 	// The callee should receive it
 	calleeConn.SetReadDeadline(time.Now().Add(2 * time.Second))
@@ -297,11 +298,10 @@ func TestMediaRelayPortLatching(t *testing.T) {
 		t.Errorf("Got %d bytes, want %d", n, len(pkt))
 	}
 
-	// Now send from callee → karl → should reach caller via latched address
-	calleeLegPort := answerResp.Streams[0].LocalPort
-	karlCalleeAddr, _ := net.ResolveUDPAddr("udp", fmt.Sprintf("127.0.0.1:%d", calleeLegPort))
+	// Now send from callee → callerLegPort → karl → should reach caller via latched address
+	karlAddr, _ := net.ResolveUDPAddr("udp", fmt.Sprintf("127.0.0.1:%d", callerLegPort))
 	replyPkt := buildRTPPacket(1, 160, 0x22222222, []byte{0xAA})
-	calleeConn.WriteToUDP(replyPkt, karlCalleeAddr)
+	calleeConn.WriteToUDP(replyPkt, karlAddr)
 
 	callerConn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	n, _, readErr = callerConn.ReadFromUDP(buf)

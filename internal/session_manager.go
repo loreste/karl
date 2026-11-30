@@ -902,13 +902,21 @@ func (sr *SessionRegistry) AllocateMediaPorts(localIP string, minPort, maxPort i
 		start++
 	}
 
-	// Scan from hint, then wrap around
-	for _, base := range []int{start, minPort} {
-		end := maxPort
-		if base == minPort {
-			end = start // wrap: only scan up to where we started
+	// Scan from hint up to the top of the range, then wrap around to the
+	// bottom. When the hint is the range start, the wrap-around scan is a
+	// no-op.
+	for _, scan := range []struct{ base, end int }{
+		{start, maxPort},
+		{minPort, start},
+	} {
+		base := scan.base
+		if base%2 != 0 {
+			base++
 		}
-		for port := base; port < end; port += 2 {
+		if base >= scan.end {
+			continue
+		}
+		for port := base; port < scan.end; port += 2 {
 			rtpConn, err = net.ListenUDP("udp", &net.UDPAddr{IP: ip, Port: port})
 			if err != nil {
 				continue

@@ -8,7 +8,7 @@ import (
 
 // Set at build time via: go build -ldflags "-X main.version=1.0.0 -X main.commit=$(git rev-parse --short HEAD) -X main.buildDate=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 var (
-	version   = "0.1.0"
+	version   = "0.6.0"
 	commit    = "dev"
 	buildDate = "unknown"
 )
