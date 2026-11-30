@@ -32,7 +32,7 @@ func TestFullMediaRelayFlow(t *testing.T) {
 	// Use localhost and a narrow ephemeral range for the test
 	config.Integration.MediaIP = "127.0.0.1"
 	config.Integration.PublicIP = ""
-	config.Sessions = &internal.SessionConfig{MinPort: 40000, MaxPort: 41000}
+	config.Sessions = &internal.SessionConfig{MinPort: 20000, MaxPort: 65000}
 
 	offerHandler := NewOfferHandler(registry, config)
 	answerHandler := NewAnswerHandler(registry, config)
@@ -239,7 +239,7 @@ func TestMediaRelayPortLatching(t *testing.T) {
 	config := createTestConfig()
 	config.Integration.MediaIP = "127.0.0.1"
 	config.Integration.PublicIP = ""
-	config.Sessions = &internal.SessionConfig{MinPort: 41000, MaxPort: 42000}
+	config.Sessions = &internal.SessionConfig{MinPort: 20000, MaxPort: 65000}
 
 	offerHandler := NewOfferHandler(registry, config)
 	answerHandler := NewAnswerHandler(registry, config)
@@ -320,7 +320,7 @@ func TestMediaRelayBlocking(t *testing.T) {
 	config := createTestConfig()
 	config.Integration.MediaIP = "127.0.0.1"
 	config.Integration.PublicIP = ""
-	config.Sessions = &internal.SessionConfig{MinPort: 42000, MaxPort: 43000}
+	config.Sessions = &internal.SessionConfig{MinPort: 20000, MaxPort: 65000}
 
 	offerHandler := NewOfferHandler(registry, config)
 	answerHandler := NewAnswerHandler(registry, config)
@@ -385,7 +385,7 @@ func TestMediaRelayOnPacketHook(t *testing.T) {
 	config := createTestConfig()
 	config.Integration.MediaIP = "127.0.0.1"
 	config.Integration.PublicIP = ""
-	config.Sessions = &internal.SessionConfig{MinPort: 43000, MaxPort: 44000}
+	config.Sessions = &internal.SessionConfig{MinPort: 20000, MaxPort: 65000}
 
 	offerHandler := NewOfferHandler(registry, config)
 	answerHandler := NewAnswerHandler(registry, config)
