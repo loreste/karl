@@ -114,6 +114,13 @@ func (cl *CallLeg) SetRemoteAddr(ip net.IP, port int) {
 	cl.mu.Unlock()
 }
 
+// SnapshotRemoteAddr returns a thread-safe snapshot of the leg's remote address.
+func (cl *CallLeg) SnapshotRemoteAddr() (ip net.IP, rtpPort, rtcpPort int) {
+	cl.mu.Lock()
+	defer cl.mu.Unlock()
+	return cloneIP(cl.IP), cl.Port, cl.RTCPPort
+}
+
 // SetMediaBlocked sets the media blocked flag (thread-safe).
 func (cl *CallLeg) SetMediaBlocked(blocked bool) {
 	cl.mu.Lock()
@@ -300,9 +307,10 @@ type SessionRegistry struct {
 	cleanupTicker *time.Ticker
 	stopCleanup   chan struct{}
 	sessionTTL    time.Duration
-	maxSessions   int
-	onSessionEnd  func(*MediaSession)
-	nextMediaPort atomic.Int32 // hint for AllocateMediaPorts to avoid scanning from bottom
+	maxSessions    int
+	onSessionCreate func(*MediaSession)
+	onSessionEnd    func(*MediaSession)
+	nextMediaPort  atomic.Int32 // hint for AllocateMediaPorts to avoid scanning from bottom
 }
 
 // NewSessionRegistry creates a new session registry
@@ -330,6 +338,13 @@ func NewSessionRegistry(sessionTTL time.Duration, opts ...func(*SessionRegistry)
 // WithMaxSessions sets the maximum number of concurrent sessions.
 func WithMaxSessions(max int) func(*SessionRegistry) {
 	return func(sr *SessionRegistry) { sr.maxSessions = max }
+}
+
+// SetOnSessionCreate sets the callback for session creation.
+func (sr *SessionRegistry) SetOnSessionCreate(callback func(*MediaSession)) {
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	sr.onSessionCreate = callback
 }
 
 // SetOnSessionEnd sets the callback for session termination
@@ -381,9 +396,9 @@ func (sr *SessionRegistry) cleanupStaleSessions() {
 // CreateSession creates a new media session. Returns nil if max sessions reached.
 func (sr *SessionRegistry) CreateSession(callID, fromTag string) *MediaSession {
 	sr.mu.Lock()
-	defer sr.mu.Unlock()
 
 	if sr.maxSessions > 0 && len(sr.sessions) >= sr.maxSessions {
+		sr.mu.Unlock()
 		return nil
 	}
 
@@ -409,6 +424,12 @@ func (sr *SessionRegistry) CreateSession(callID, fromTag string) *MediaSession {
 	sr.sessions[session.ID] = session
 	sr.callIDIndex[callID] = append(sr.callIDIndex[callID], session)
 	sr.fromTagIndex[fromTag] = session
+	callback := sr.onSessionCreate
+	sr.mu.Unlock()
+
+	if callback != nil {
+		callback(session)
+	}
 
 	return session
 }

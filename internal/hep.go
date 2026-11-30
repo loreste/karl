@@ -2,6 +2,7 @@ package internal
 
 import (
 	"encoding/binary"
+	"fmt"
 	"net"
 	"sync"
 	"time"
@@ -103,7 +104,13 @@ func (h *HEPExporter) send(srcIP, dstIP net.IP, srcPort, dstPort uint16, protoTy
 	chunks = append(chunks, makeChunk(chunkPayload, payload)...)
 
 	// HEP3 header: "HEP3" + total length (2 bytes)
+	// Both the header length field and each chunk's length field are uint16,
+	// so the message must not exceed 65535 bytes or it would be silently
+	// truncated / corrupted on the wire.
 	totalLen := 4 + 2 + len(chunks)
+	if totalLen > 0xFFFF {
+		return fmt.Errorf("HEP message too large: %d bytes (max %d)", totalLen, 0xFFFF)
+	}
 	msg := make([]byte, totalLen)
 	copy(msg, "HEP3")
 	binary.BigEndian.PutUint16(msg[4:6], uint16(totalLen))

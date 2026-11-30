@@ -18,6 +18,11 @@ type MediaRelay struct {
 	wg        sync.WaitGroup
 	OnPacket  func(session *MediaSession, srcLeg *CallLeg, packet []byte)
 	OnTimeout func(session *MediaSession)
+	// OnRTCP is called for each forwarded RTCP packet, after SRTCP processing.
+	// sender is the leg whose peer originated the packet (the RTCP source);
+	// receiver is the leg whose peer will receive the forwarded packet;
+	// remote is the observed source address of the received packet (may be nil).
+	OnRTCP func(session *MediaSession, sender, receiver *CallLeg, payload []byte, remote *net.UDPAddr)
 }
 
 // NewMediaRelay creates a relay for the given session.
@@ -244,7 +249,7 @@ func (r *MediaRelay) rtcpReadLoop(src, dst *CallLeg) {
 		}
 
 		src.RTCPConn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-		n, _, err := src.RTCPConn.ReadFromUDP(buf)
+		n, remoteAddr, err := src.RTCPConn.ReadFromUDP(buf)
 		if err != nil {
 			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
 				continue
@@ -295,7 +300,17 @@ func (r *MediaRelay) rtcpReadLoop(src, dst *CallLeg) {
 		}
 
 		fwdAddr := &net.UDPAddr{IP: fwdIP, Port: fwdRTCPPort}
-		dst.RTCPConn.WriteToUDP(pkt[:n], fwdAddr)
+		if _, err := dst.RTCPConn.WriteToUDP(pkt[:n], fwdAddr); err != nil {
+			atomic.AddUint32(&dst.PacketsLost, 1)
+			continue
+		}
+
+		// HEP/Homer export hook — dst is the actual sender of the packet
+		if r.OnRTCP != nil {
+			hook := make([]byte, n)
+			copy(hook, pkt[:n])
+			r.OnRTCP(r.session, dst, src, hook, remoteAddr)
+		}
 	}
 }
 

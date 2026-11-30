@@ -23,11 +23,18 @@ type AnswerHandler struct {
 	config           *internal.Config
 	ifaceSelector    *internal.InterfaceSelector
 	recordingManager RecordingWriter
+	hepExporter      *internal.HEPExporter
 }
 
 // SetRecordingManager sets the recording manager for media capture.
 func (h *AnswerHandler) SetRecordingManager(rm RecordingWriter) {
 	h.recordingManager = rm
+}
+
+// SetHEPExporter wires a HEP/Homer exporter into the media relay so RTCP
+// packets forwarded between legs can be exported to Homer.
+func (h *AnswerHandler) SetHEPExporter(exporter *internal.HEPExporter) {
+	h.hepExporter = exporter
 }
 
 // NewAnswerHandler creates a new answer handler
@@ -741,6 +748,33 @@ func (h *AnswerHandler) startMediaRelay(session *internal.MediaSession, flags *n
 			isCaller := (srcLeg == s.CallerLeg)
 			pt := pkt[1] & 0x7F
 			rm.WriteRTPPacket(s.ID, pkt[12:], pt, isCaller)
+		}
+	}
+
+	// Wire HEP/Homer RTCP export
+	if h.hepExporter != nil {
+		hep := h.hepExporter
+		relay.OnRTCP = func(s *internal.MediaSession, sender, receiver *internal.CallLeg, payload []byte, remote *net.UDPAddr) {
+			var srcIP net.IP
+			var srcPort uint16
+			if remote != nil {
+				srcIP = remote.IP
+				srcPort = uint16(remote.Port)
+			} else {
+				senderIP, _, srcPortInt := sender.SnapshotRemoteAddr()
+				srcIP = senderIP
+				srcPort = uint16(srcPortInt)
+			}
+
+			dstIP, _, dstPortInt := receiver.SnapshotRemoteAddr()
+			dstPort := uint16(dstPortInt)
+
+			if srcIP == nil || dstIP == nil || srcPort == 0 || dstPort == 0 {
+				return
+			}
+			if err := hep.SendRTCP(srcIP, dstIP, srcPort, dstPort, payload, s.CallID); err != nil {
+				log.Printf("HEP RTCP export failed: %v", err)
+			}
 		}
 	}
 

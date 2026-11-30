@@ -37,6 +37,9 @@ type KarlServer struct {
 	resources      *internal.ResourceGroup // For tracking all resources
 	healthServer   *http.Server            // Health check server
 
+	// Graceful shutdown
+	shutdownMgr *internal.GracefulShutdownManager
+
 	// New components
 	sessionRegistry  *internal.SessionRegistry
 	ngListener       *internal.NGSocketListener
@@ -65,6 +68,9 @@ func (k *KarlServer) Start() error {
 	if err := k.loadConfig(); err != nil {
 		return fmt.Errorf("failed to load configuration: %w", err)
 	}
+
+	// Create graceful shutdown manager (before services so they can wire into it)
+	k.shutdownMgr = internal.NewGracefulShutdownManager(internal.DefaultGracefulShutdownConfig())
 
 	// Set up signal handling
 	k.setupSignalHandler()
@@ -151,30 +157,35 @@ func (k *KarlServer) Start() error {
 	return nil
 }
 
-// setupSignalHandler sets up system signal handling for graceful shutdown
+// setupSignalHandler sets up system signal handling for graceful shutdown.
+// First signal starts a drain (active calls finish, new calls rejected).
+// Second signal forces an immediate exit.
 func (k *KarlServer) setupSignalHandler() {
 	signalChan := make(chan os.Signal, 1)
 	signal.Notify(signalChan, os.Interrupt, syscall.SIGTERM)
 
 	go func() {
 		<-signalChan
-		k.mu.Lock()
-		if k.isShuttingDown {
-			k.mu.Unlock()
-			return
-		}
-		k.isShuttingDown = true
-		k.mu.Unlock()
+		log.Println("Shutdown signal received, draining active calls...")
 
-		log.Println("🛑 Shutdown signal received")
-		k.Shutdown()
+		done := make(chan struct{})
+		go func() {
+			k.Shutdown()
+			close(done)
+		}()
+
+		select {
+		case <-done:
+		case <-signalChan:
+			log.Println("Second signal received, forcing exit")
+			os.Exit(1)
+		}
 	}()
 }
 
-// Shutdown performs a graceful shutdown of all server components
+// Shutdown drains active calls then tears down all components.
+// Safe to call directly (e.g. from tests or an admin API).
 func (k *KarlServer) Shutdown() {
-	log.Println("🔄 Starting graceful shutdown...")
-
 	k.mu.Lock()
 	if k.isShuttingDown {
 		k.mu.Unlock()
@@ -183,85 +194,77 @@ func (k *KarlServer) Shutdown() {
 	k.isShuttingDown = true
 	k.mu.Unlock()
 
-	// Cancel context to stop all operations
+	// Phase 1: drain — let active calls finish naturally.
+	internal.SetReadinessState(false, "Shutting down")
+
+	if k.shutdownMgr != nil {
+		_ = k.shutdownMgr.StartDrain()
+
+		select {
+		case <-k.shutdownMgr.WaitForDrain():
+			log.Println("All calls drained")
+		case <-time.After(35 * time.Second):
+			log.Println("Drain timeout reached, proceeding with shutdown")
+		}
+	}
+
+	// Phase 2: hard teardown.
 	k.cancel()
 
 	k.mu.Lock()
-	// Stop WebRTC stats monitoring
 	if k.webrtcStats != nil {
 		k.webrtcStats.StopMonitoring()
 		k.webrtcStats = nil
 	}
-
-	// Clean up SRTP transcoder
 	if k.srtpTranscoder != nil {
-		k.srtpTranscoder.Context = nil // ✅ Reset context instead of calling Close()
+		k.srtpTranscoder.Context = nil
 		k.srtpTranscoder = nil
 	}
-
-	// Clean up RTP transcoder
 	if k.transcoder != nil {
 		k.transcoder.Close()
 	}
-
-	// Close WebRTC session
 	if k.webrtcSession != nil {
 		if err := k.webrtcSession.Close(); err != nil {
-			log.Printf("⚠️ Error closing WebRTC session: %v", err)
+			log.Printf("Error closing WebRTC session: %v", err)
 		}
 		k.webrtcSession = nil
 	}
-
-	// Stop RTP control
 	if k.rtpControl != nil {
 		k.rtpControl.Stop()
 		k.rtpControl = nil
 	}
-
-	// Close database connections
 	if k.database != nil {
 		k.database.Close()
 	}
-
-	// Close Redis connections
 	if k.redisCache != nil {
 		k.redisCache.Close()
 	}
-
-	// Stop Unix socket listener
+	if k.hepExporter != nil {
+		k.hepExporter.Close()
+		k.hepExporter = nil
+	}
 	if k.rtpSocket != nil {
 		k.rtpSocket.Stop()
 	}
-
-	// Stop NG socket listener
 	if k.ngListener != nil {
 		if err := k.ngListener.Stop(); err != nil {
-			log.Printf("⚠️ Error stopping NG listener: %v", err)
+			log.Printf("Error stopping NG listener: %v", err)
 		}
 	}
-
-	// Stop SIPREC recordings
 	if k.siprecRecorder != nil {
 		k.siprecRecorder.Close()
 		k.siprecRecorder = nil
 	}
-
-	// Stop RTCP handler
 	if k.rtcpHandler != nil {
 		k.rtcpHandler.Stop()
 	}
-
-	// Stop session registry
 	if k.sessionRegistry != nil {
 		k.sessionRegistry.Stop()
 	}
-
 	k.mu.Unlock()
 
-	// Stop the worker pool
 	internal.StopWorkerPool()
 
-	// Wait with timeout for all goroutines to finish
 	done := make(chan struct{})
 	go func() {
 		k.wg.Wait()
@@ -270,13 +273,12 @@ func (k *KarlServer) Shutdown() {
 
 	select {
 	case <-done:
-		log.Println("✅ All goroutines completed successfully")
+		log.Println("All goroutines completed")
 	case <-time.After(5 * time.Second):
-		log.Println("⚠️ Shutdown timed out waiting for goroutines")
+		log.Println("Shutdown timed out waiting for goroutines")
 	}
 
-	log.Println("✅ Graceful shutdown completed")
-	os.Exit(0)
+	log.Println("Shutdown complete")
 }
 
 // GetConfig returns the current configuration

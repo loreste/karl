@@ -64,6 +64,7 @@ type NGSocketListener struct {
 	sessionRegistry *SessionRegistry
 	handlers        map[string]NGCommandHandler
 	siprecRecorder  *SIPRECRecorder
+	hepExporter     *HEPExporter
 
 	// Socket connections
 	unixListener net.Listener
@@ -190,6 +191,15 @@ func (l *NGSocketListener) SetSIPRECRecorder(recorder *SIPRECRecorder) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.siprecRecorder = recorder
+}
+
+// SetHEPExporter wires a HEP/Homer exporter into the listener. Datagram flow
+// from the SIP proxy (UDP mode) is exported as SIP so Homer sees the control
+// plane. Failures are logged and never block the command path.
+func (l *NGSocketListener) SetHEPExporter(exporter *HEPExporter) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.hepExporter = exporter
 }
 
 // Start starts the NG socket listener
@@ -421,11 +431,55 @@ func (l *NGSocketListener) udpReadLoop() {
 					ngParseErrors.Inc()
 				}
 			}()
+
+			// HEP/Homer SIP export — raw datagram from the proxy
+			l.exportSIP(data, addr)
+
 			response := l.processMessage(data, addr)
 			if _, err := l.udpConn.WriteToUDP(response, addr); err != nil {
 				log.Printf("Error sending UDP response: %v", err)
 			}
 		}(data, addr)
+	}
+}
+
+// exportSIP forwards the raw datagram received from the proxy to Homer as a SIP
+// capture. Local address is taken from the local UDP socket; the payload is the
+// complete datagram (cookie + bencoded dictionary), which correlates well with
+// the Homer capture. Failures are logged and never fail the command path.
+func (l *NGSocketListener) exportSIP(data []byte, addr *net.UDPAddr) {
+	l.mu.RLock()
+	exporter := l.hepExporter
+	l.mu.RUnlock()
+	if exporter == nil {
+		return
+	}
+
+	// Best-effort local address from the listener socket
+	localIP := net.IPv4zero
+	localPort := 0
+	if l.udpConn != nil {
+		if localAddr, ok := l.udpConn.LocalAddr().(*net.UDPAddr); ok && localAddr != nil {
+			localIP = localAddr.IP
+			localPort = localAddr.Port
+		}
+	}
+	if localPort == 0 {
+		return
+	}
+
+	// Cookie (correlation id) is the first token before the first space
+	cookie := ""
+	if idx := bytes.IndexByte(data, ' '); idx > 0 {
+		cookie = string(data[:idx])
+	}
+
+	if addr == nil {
+		return
+	}
+
+	if err := exporter.SendSIP(addr.IP, localIP, uint16(addr.Port), uint16(localPort), data, cookie); err != nil {
+		log.Printf("HEP SIP export failed: %v", err)
 	}
 }
 

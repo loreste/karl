@@ -40,6 +40,10 @@ func (k *KarlServer) initializeServices() error {
 		return err
 	}
 
+	// Initialize HEP/Homer exporter (must precede the NG listener so the
+	// answer handler and listener can be wired with the exporter)
+	k.initializeHEP()
+
 	// Initialize NG Socket Listener
 	if err := k.initializeNGSocketListener(); err != nil {
 		log.Printf("Warning: NG socket listener not started: %v", err)
@@ -69,9 +73,6 @@ func (k *KarlServer) initializeServices() error {
 
 	// Initialize Cluster Manager (requires Redis)
 	k.initializeCluster()
-
-	// Initialize HEP/Homer exporter
-	k.initializeHEP()
 
 	log.Println("All services initialized successfully")
 	return nil
@@ -116,6 +117,7 @@ func (k *KarlServer) initializeHEP() {
 	k.mu.RUnlock()
 
 	if config.HEP == nil || !config.HEP.Enabled || config.HEP.ServerAddr == "" {
+		log.Println("HEP/Homer exporter disabled in configuration")
 		return
 	}
 
@@ -145,7 +147,14 @@ func (k *KarlServer) initializeSessionRegistry() error {
 	}
 	k.sessionRegistry = internal.NewSessionRegistry(sessionTTL, opts...)
 
-	// Set callback for session termination metrics
+	// Track session lifecycle for graceful shutdown drain and metrics.
+	if k.shutdownMgr != nil {
+		mgr := k.shutdownMgr
+		k.sessionRegistry.SetOnSessionCreate(func(_ *internal.MediaSession) {
+			mgr.IncrementConnections()
+		})
+	}
+
 	k.sessionRegistry.SetOnSessionEnd(func(session *internal.MediaSession) {
 		session.Lock()
 		if session.Stats.Duration > 0 {
@@ -153,6 +162,9 @@ func (k *KarlServer) initializeSessionRegistry() error {
 		}
 		session.Unlock()
 		internal.SetActiveSessionCount(k.sessionRegistry.GetActiveCount())
+		if k.shutdownMgr != nil {
+			k.shutdownMgr.DecrementConnections()
+		}
 	})
 
 	log.Println("Session registry initialized")
@@ -228,7 +240,16 @@ func (k *KarlServer) initializeNGSocketListener() error {
 		return nil
 	}
 
+	k.mu.RLock()
+	hepExporter := k.hepExporter
+	k.mu.RUnlock()
+
 	k.ngListener = internal.NewNGSocketListener(config, k.sessionRegistry)
+
+	// Wire HEP/Homer SIP export into the listener if configured
+	if hepExporter != nil {
+		k.ngListener.SetHEPExporter(hepExporter)
+	}
 
 	// Wire the proper commands/ handlers (offer, answer) which create real
 	// CallLegs with UDP sockets and start MediaRelay for forwarding.
@@ -238,6 +259,11 @@ func (k *KarlServer) initializeNGSocketListener() error {
 	// Set up recording hook on answer handler if recording is configured
 	if config.Recording != nil && config.Recording.Enabled {
 		answerHandler.SetRecordingManager(k.recordingManager)
+	}
+
+	// Wire HEP/Homer RTCP export into the answer handler if configured
+	if hepExporter != nil {
+		answerHandler.SetHEPExporter(hepExporter)
 	}
 
 	deleteHandler := commands.NewDeleteHandler(k.sessionRegistry)
