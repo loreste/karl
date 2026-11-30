@@ -184,7 +184,7 @@ func (h *RTCPHandler) Start() {
 	log.Printf("RTCP handler started with interval %v", h.config.Interval)
 }
 
-// Stop stops the RTCP handler
+// Stop stops the RTCP handler. Safe to call multiple times.
 func (h *RTCPHandler) Stop() {
 	h.mu.Lock()
 	if !h.running {
@@ -192,9 +192,14 @@ func (h *RTCPHandler) Stop() {
 		return
 	}
 	h.running = false
+	ch := h.stopChan
 	h.mu.Unlock()
 
-	close(h.stopChan)
+	select {
+	case <-ch: // already closed
+	default:
+		close(ch)
+	}
 	h.wg.Wait()
 
 	log.Println("RTCP handler stopped")

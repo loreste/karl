@@ -106,6 +106,14 @@ type AssociationXML struct {
 
 // NewSIPRECRecorder creates a new SIPREC recorder
 func NewSIPRECRecorder(config *RecordingConfig) *SIPRECRecorder {
+	if config == nil {
+		config = &RecordingConfig{
+			Enabled:  true,
+			BasePath: "/var/lib/karl/recordings",
+			Format:   "wav",
+			Mode:     "mixed",
+		}
+	}
 	return &SIPRECRecorder{
 		sessions: make(map[string]*SIPRECSession),
 		config:   config,
@@ -338,6 +346,18 @@ func (sr *SIPRECRecorder) GetActiveCount() int {
 		}
 	}
 	return count
+}
+
+// Close stops all active recording sessions (used during shutdown)
+func (sr *SIPRECRecorder) Close() {
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	for _, session := range sr.sessions {
+		if session.Status == SIPRECStatusActive || session.Status == SIPRECStatusPaused {
+			session.Status = SIPRECStatusComplete
+			session.Recording.Active = false
+		}
+	}
 }
 
 // Cleanup removes old completed sessions

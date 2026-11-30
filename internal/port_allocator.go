@@ -256,14 +256,9 @@ func (pa *PortAllocator) AllocatePort(sessionID string) (int, error) {
 	select {
 	case pair := <-pa.pairPool:
 		pa.poolHits.Add(1)
-		// Return RTCP to pool for single port allocation
-		go func() {
-			select {
-			case pa.pairPool <- portPair{rtp: pair.rtcp, rtcp: pair.rtcp + 1}:
-			default:
-				pa.markPortAvailable(pair.rtcp)
-			}
-		}()
+		// Release the RTCP port back — don't re-enqueue as a pair because
+		// the RTCP port is odd and would violate the EvenOnly invariant.
+		go func() { pa.markPortAvailable(pair.rtcp) }()
 		pa.recordAllocation(pair.rtp, sessionID, nil)
 		return pair.rtp, nil
 	default:
@@ -389,12 +384,16 @@ func (pa *PortAllocator) tryReservePortPair(rtpPort int) bool {
 		return true
 	}
 
-	// Different shards - lock both
-	rtpShard.mu.Lock()
-	rtcpShard.mu.Lock()
+	// Different shards — lock in index order to prevent deadlock
+	first, second := rtpShard, rtcpShard
+	if uint32(rtpPort)&pa.shardMask > uint32(rtcpPort)&pa.shardMask {
+		first, second = rtcpShard, rtpShard
+	}
+	first.mu.Lock()
+	second.mu.Lock()
 
-	defer rtpShard.mu.Unlock()
-	defer rtcpShard.mu.Unlock()
+	defer first.mu.Unlock()
+	defer second.mu.Unlock()
 
 	if _, exists := rtpShard.allocated[rtpPort]; exists {
 		return false

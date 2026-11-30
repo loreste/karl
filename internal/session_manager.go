@@ -302,6 +302,7 @@ type SessionRegistry struct {
 	sessionTTL    time.Duration
 	maxSessions   int
 	onSessionEnd  func(*MediaSession)
+	nextMediaPort atomic.Int32 // hint for AllocateMediaPorts to avoid scanning from bottom
 }
 
 // NewSessionRegistry creates a new session registry
@@ -351,11 +352,12 @@ func (sr *SessionRegistry) cleanupLoop() {
 	}
 }
 
-// cleanupStaleSessions removes sessions that have exceeded TTL
+// cleanupStaleSessions removes sessions that have exceeded TTL.
+// Collects stale sessions under the lock, then cleans up outside it
+// so Relay.Stop() doesn't block other commands.
 func (sr *SessionRegistry) cleanupStaleSessions() {
 	sr.mu.Lock()
-	defer sr.mu.Unlock()
-
+	var stale []*MediaSession
 	now := time.Now()
 	for id, session := range sr.sessions {
 		session.mu.RLock()
@@ -364,8 +366,15 @@ func (sr *SessionRegistry) cleanupStaleSessions() {
 		session.mu.RUnlock()
 
 		if isStale {
-			_ = sr.removeSessionLocked(id)
+			sr.removeIndexesLocked(session)
+			delete(sr.sessions, id)
+			stale = append(stale, session)
 		}
+	}
+	sr.mu.Unlock()
+
+	for _, session := range stale {
+		cleanupSessionResources(session)
 	}
 }
 
@@ -422,7 +431,9 @@ func (sr *SessionRegistry) GetSessionByCallID(callID string) []*MediaSession {
 	return result
 }
 
-// GetSessionByTags retrieves a session by Call-ID and tags
+// GetSessionByTags retrieves a session by Call-ID and tags.
+// Matches from-tag against either stored tag so re-INVITEs and BYEs
+// from the callee (whose from-tag is the session's ToTag) find the session.
 func (sr *SessionRegistry) GetSessionByTags(callID, fromTag, toTag string) *MediaSession {
 	sr.mu.RLock()
 	defer sr.mu.RUnlock()
@@ -430,9 +441,10 @@ func (sr *SessionRegistry) GetSessionByTags(callID, fromTag, toTag string) *Medi
 	sessions := sr.callIDIndex[callID]
 	for _, session := range sessions {
 		session.mu.RLock()
-		match := session.FromTag == fromTag && (toTag == "" || session.ToTag == toTag)
+		tagMatch := session.FromTag == fromTag || session.ToTag == fromTag
+		toOK := toTag == "" || session.ToTag == toTag || session.FromTag == toTag
 		session.mu.RUnlock()
-		if match {
+		if tagMatch && toOK {
 			return session
 		}
 	}
@@ -500,7 +512,8 @@ func (sr *SessionRegistry) UpdateSessionStateTyped(sessionID string, state Sessi
 	return nil
 }
 
-// SetCallerLeg sets the caller leg for a session
+// SetCallerLeg sets the caller leg for a session, closing the old leg's
+// sockets if one existed (prevents leaks on re-INVITE).
 func (sr *SessionRegistry) SetCallerLeg(sessionID string, leg *CallLeg) error {
 	sr.mu.Lock()
 	defer sr.mu.Unlock()
@@ -511,6 +524,7 @@ func (sr *SessionRegistry) SetCallerLeg(sessionID string, leg *CallLeg) error {
 	}
 
 	session.mu.Lock()
+	oldLeg := session.CallerLeg
 	session.CallerLeg = leg
 	if leg.SSRC != 0 {
 		session.SSRCToLeg[leg.SSRC] = leg
@@ -519,10 +533,15 @@ func (sr *SessionRegistry) SetCallerLeg(sessionID string, leg *CallLeg) error {
 	session.UpdatedAt = time.Now()
 	session.mu.Unlock()
 
+	if oldLeg != nil && oldLeg != leg {
+		closeCallLeg(oldLeg)
+	}
+
 	return nil
 }
 
-// SetCalleeLeg sets the callee leg for a session
+// SetCalleeLeg sets the callee leg for a session, closing the old leg's
+// sockets if one existed (prevents leaks on re-INVITE).
 func (sr *SessionRegistry) SetCalleeLeg(sessionID string, leg *CallLeg) error {
 	sr.mu.Lock()
 	defer sr.mu.Unlock()
@@ -533,6 +552,7 @@ func (sr *SessionRegistry) SetCalleeLeg(sessionID string, leg *CallLeg) error {
 	}
 
 	session.mu.Lock()
+	oldLeg := session.CalleeLeg
 	session.CalleeLeg = leg
 	session.ToTag = leg.Tag
 	if leg.SSRC != 0 {
@@ -541,6 +561,10 @@ func (sr *SessionRegistry) SetCalleeLeg(sessionID string, leg *CallLeg) error {
 	}
 	session.UpdatedAt = time.Now()
 	session.mu.Unlock()
+
+	if oldLeg != nil && oldLeg != leg {
+		closeCallLeg(oldLeg)
+	}
 
 	return nil
 }
@@ -576,24 +600,46 @@ func (sr *SessionRegistry) RegisterSSRC(sessionID string, ssrc uint32, isCaller 
 	return nil
 }
 
-// DeleteSession removes a session
+// DeleteSession removes a session. Indexes are removed under the lock;
+// relay stop and connection cleanup happen outside it so other commands
+// aren't blocked while goroutines drain.
 func (sr *SessionRegistry) DeleteSession(sessionID string) error {
 	sr.mu.Lock()
-	defer sr.mu.Unlock()
-
-	return sr.removeSessionLocked(sessionID)
-}
-
-// removeSessionLocked removes a session (caller must hold write lock)
-func (sr *SessionRegistry) removeSessionLocked(sessionID string) error {
 	session, ok := sr.sessions[sessionID]
 	if !ok {
+		sr.mu.Unlock()
 		return fmt.Errorf("session not found: %s", sessionID)
 	}
+	sr.removeIndexesLocked(session)
+	delete(sr.sessions, sessionID)
+	sr.mu.Unlock()
 
-	// Stop media relays BEFORE acquiring session lock to avoid deadlock:
-	// Relay.Stop() calls wg.Wait(), and relay goroutines acquire session.mu.RLock()
-	// in the timeout loop. If we hold session.mu.Lock here, that deadlocks.
+	cleanupSessionResources(session)
+	return nil
+}
+
+// removeIndexesLocked removes a session from all lookup indexes.
+// Caller must hold sr.mu write lock.
+func (sr *SessionRegistry) removeIndexesLocked(session *MediaSession) {
+	sessions := sr.callIDIndex[session.CallID]
+	for i, s := range sessions {
+		if s.ID == session.ID {
+			sr.callIDIndex[session.CallID] = append(sessions[:i], sessions[i+1:]...)
+			break
+		}
+	}
+	if len(sr.callIDIndex[session.CallID]) == 0 {
+		delete(sr.callIDIndex, session.CallID)
+	}
+	delete(sr.fromTagIndex, session.FromTag)
+	for ssrc := range session.SSRCToLeg {
+		delete(sr.ssrcIndex, ssrc)
+	}
+}
+
+// cleanupSessionResources stops relays and closes connections/ICE agents.
+// Must be called outside the registry lock.
+func cleanupSessionResources(session *MediaSession) {
 	if session.Relay != nil {
 		session.Relay.Stop()
 	}
@@ -604,48 +650,27 @@ func (sr *SessionRegistry) removeSessionLocked(sessionID string) error {
 	}
 
 	session.mu.Lock()
-	defer session.mu.Unlock()
-
 	session.Relay = nil
-
-	// Remove from callID index
-	sessions := sr.callIDIndex[session.CallID]
-	for i, s := range sessions {
-		if s.ID == sessionID {
-			sr.callIDIndex[session.CallID] = append(sessions[:i], sessions[i+1:]...)
-			break
-		}
-	}
-	if len(sr.callIDIndex[session.CallID]) == 0 {
-		delete(sr.callIDIndex, session.CallID)
-	}
-
-	// Remove from fromTag index
-	delete(sr.fromTagIndex, session.FromTag)
-
-	// Remove SSRC mappings
-	for ssrc := range session.SSRCToLeg {
-		delete(sr.ssrcIndex, ssrc)
-	}
-
-	// Close connections and ICE agents
 	for _, leg := range []*CallLeg{session.CallerLeg, session.CalleeLeg} {
 		if leg == nil {
 			continue
 		}
-		if leg.ICEAgent != nil {
-			leg.ICEAgent.Close()
-		}
-		if leg.Conn != nil {
-			leg.Conn.Close()
-		}
-		if leg.RTCPConn != nil {
-			leg.RTCPConn.Close()
-		}
+		closeCallLeg(leg)
 	}
+	session.mu.Unlock()
+}
 
-	delete(sr.sessions, sessionID)
-	return nil
+// closeCallLeg closes a leg's sockets and ICE agent.
+func closeCallLeg(leg *CallLeg) {
+	if leg.ICEAgent != nil {
+		leg.ICEAgent.Close()
+	}
+	if leg.Conn != nil {
+		leg.Conn.Close()
+	}
+	if leg.RTCPConn != nil {
+		leg.RTCPConn.Close()
+	}
 }
 
 // ListSessions returns all active sessions
@@ -711,7 +736,8 @@ func (sr *SessionRegistry) GetStats() map[string]interface{} {
 	return stats
 }
 
-// UpdateLegStats updates statistics for a call leg
+// UpdateLegStats updates statistics for a call leg.
+// Uses atomic stores to stay consistent with the atomic adds in media_relay.
 func (session *MediaSession) UpdateLegStats(ssrc uint32, packetsSent, packetsRecv uint64, bytesSent, bytesRecv uint64) {
 	session.mu.Lock()
 	defer session.mu.Unlock()
@@ -721,11 +747,13 @@ func (session *MediaSession) UpdateLegStats(ssrc uint32, packetsSent, packetsRec
 		return
 	}
 
-	leg.PacketsSent = packetsSent
-	leg.PacketsRecv = packetsRecv
-	leg.BytesSent = bytesSent
-	leg.BytesRecv = bytesRecv
+	atomic.StoreUint64(&leg.PacketsSent, packetsSent)
+	atomic.StoreUint64(&leg.PacketsRecv, packetsRecv)
+	atomic.StoreUint64(&leg.BytesSent, bytesSent)
+	atomic.StoreUint64(&leg.BytesRecv, bytesRecv)
+	leg.mu.Lock()
 	leg.LastActivity = time.Now()
+	leg.mu.Unlock()
 }
 
 // SetFlag sets a session flag
@@ -826,32 +854,52 @@ func (sr *SessionRegistry) Stop() {
 	close(sr.stopCleanup)
 
 	sr.mu.Lock()
-	defer sr.mu.Unlock()
+	all := make([]*MediaSession, 0, len(sr.sessions))
+	for id, session := range sr.sessions {
+		sr.removeIndexesLocked(session)
+		delete(sr.sessions, id)
+		all = append(all, session)
+	}
+	sr.mu.Unlock()
 
-	for id := range sr.sessions {
-		_ = sr.removeSessionLocked(id)
+	for _, session := range all {
+		cleanupSessionResources(session)
 	}
 }
 
-// AllocateMediaPorts allocates RTP/RTCP port pairs for a session
+// AllocateMediaPorts allocates RTP/RTCP port pairs for a session.
+// Starts scanning from a remembered hint so busy ports aren't re-probed
+// on every call, and recently freed ports aren't immediately reused.
 func (sr *SessionRegistry) AllocateMediaPorts(localIP string, minPort, maxPort int) (rtpPort, rtcpPort int, rtpConn, rtcpConn *net.UDPConn, err error) {
-	// Try to find an available port pair
-	for port := minPort; port < maxPort; port += 2 {
-		rtpAddr := &net.UDPAddr{IP: net.ParseIP(localIP), Port: port}
-		rtcpAddr := &net.UDPAddr{IP: net.ParseIP(localIP), Port: port + 1}
+	ip := net.ParseIP(localIP)
+	start := int(sr.nextMediaPort.Load())
+	if start < minPort || start >= maxPort {
+		start = minPort
+	}
+	// Ensure even start
+	if start%2 != 0 {
+		start++
+	}
 
-		rtpConn, err = net.ListenUDP("udp", rtpAddr)
-		if err != nil {
-			continue
+	// Scan from hint, then wrap around
+	for _, base := range []int{start, minPort} {
+		end := maxPort
+		if base == minPort {
+			end = start // wrap: only scan up to where we started
 		}
-
-		rtcpConn, err = net.ListenUDP("udp", rtcpAddr)
-		if err != nil {
-			rtpConn.Close()
-			continue
+		for port := base; port < end; port += 2 {
+			rtpConn, err = net.ListenUDP("udp", &net.UDPAddr{IP: ip, Port: port})
+			if err != nil {
+				continue
+			}
+			rtcpConn, err = net.ListenUDP("udp", &net.UDPAddr{IP: ip, Port: port + 1})
+			if err != nil {
+				rtpConn.Close()
+				continue
+			}
+			sr.nextMediaPort.Store(int32(port + 2))
+			return port, port + 1, rtpConn, rtcpConn, nil
 		}
-
-		return port, port + 1, rtpConn, rtcpConn, nil
 	}
 
 	return 0, 0, nil, nil, fmt.Errorf("no available port pair in range %d-%d", minPort, maxPort)

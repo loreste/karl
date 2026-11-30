@@ -358,17 +358,22 @@ func NewSessionDrainManager(shutdownMgr *GracefulShutdownManager) *SessionDrainM
 	}
 }
 
-// RegisterSession registers a session for drain tracking
-func (sdm *SessionDrainManager) RegisterSession(sessionID string) {
+// RegisterSession registers a session for drain tracking.
+// Returns false if the server is draining and new sessions are rejected.
+func (sdm *SessionDrainManager) RegisterSession(sessionID string) bool {
 	sdm.mu.Lock()
 	defer sdm.mu.Unlock()
+
+	if !sdm.shutdownMgr.IncrementConnections() {
+		return false // draining — reject
+	}
 
 	sdm.sessions[sessionID] = &DrainableSession{
 		ID:         sessionID,
 		StartTime:  time.Now(),
 		LastActive: time.Now(),
 	}
-	sdm.shutdownMgr.IncrementConnections()
+	return true
 }
 
 // UnregisterSession removes a session from drain tracking

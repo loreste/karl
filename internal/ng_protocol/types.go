@@ -27,6 +27,7 @@ const (
 	CmdStopForward    = "stop forwarding"
 	CmdPlayMedia      = "play media"
 	CmdStopMedia      = "stop media"
+	CmdSIPREC         = "siprec"
 )
 
 // Result codes for NG protocol responses

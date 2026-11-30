@@ -111,10 +111,8 @@ func TestFullMediaRelayFlow(t *testing.T) {
 	calleeLegPort := answerResp.Streams[0].LocalPort
 	t.Logf("Answer allocated callee-leg local port: %d", calleeLegPort)
 
-	// Now we need to fix the caller leg's remote address.
-	// The offer SDP had port 0 (we used 0 because caller didn't know its port yet).
-	// In real rtpengine, the caller's IP:port comes from the SDP c= and m= lines.
-	// We need to update the caller leg with the actual caller address.
+	// Set caller leg's remote address so the relay knows where to reach the caller.
+	// The offer SDP had port 0, so we patch it with the simulated caller's port.
 	session := registry.GetSessionByTags("test-media-flow", "caller-tag", "callee-tag")
 	if session == nil {
 		t.Fatal("Session not found after answer")
@@ -138,12 +136,16 @@ func TestFullMediaRelayFlow(t *testing.T) {
 	// Give the relay goroutines a moment to start
 	time.Sleep(50 * time.Millisecond)
 
-	// --- Step 5: Send RTP from caller → karl → callee ---
+	// In real signaling:
+	//  - Offer SDP (with callerLegPort) goes to the callee → callee sends to callerLegPort
+	//  - Answer SDP (with calleeLegPort) goes to the caller → caller sends to calleeLegPort
+
+	// --- Step 5: Send RTP from caller → calleeLegPort → karl → callee ---
 	callerPayload := []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}
 	callerPkt := buildRTPPacket(100, 1600, 0xDEADBEEF, callerPayload)
 
-	karlCallerAddr, _ := net.ResolveUDPAddr("udp", fmt.Sprintf("127.0.0.1:%d", callerLegPort))
-	_, err = callerConn.WriteToUDP(callerPkt, karlCallerAddr)
+	karlCalleeAddr, _ := net.ResolveUDPAddr("udp", fmt.Sprintf("127.0.0.1:%d", calleeLegPort))
+	_, err = callerConn.WriteToUDP(callerPkt, karlCalleeAddr)
 	if err != nil {
 		t.Fatalf("Caller send failed: %v", err)
 	}
@@ -167,12 +169,12 @@ func TestFullMediaRelayFlow(t *testing.T) {
 	}
 	t.Log("Caller → Karl → Callee: packet forwarded correctly")
 
-	// --- Step 6: Send RTP from callee → karl → caller ---
+	// --- Step 6: Send RTP from callee → callerLegPort → karl → caller ---
 	calleePayload := []byte{0xAA, 0xBB, 0xCC, 0xDD}
 	calleePkt := buildRTPPacket(200, 3200, 0xCAFEBABE, calleePayload)
 
-	karlCalleeAddr, _ := net.ResolveUDPAddr("udp", fmt.Sprintf("127.0.0.1:%d", calleeLegPort))
-	_, err = calleeConn.WriteToUDP(calleePkt, karlCalleeAddr)
+	karlCallerAddr, _ := net.ResolveUDPAddr("udp", fmt.Sprintf("127.0.0.1:%d", callerLegPort))
+	_, err = calleeConn.WriteToUDP(calleePkt, karlCallerAddr)
 	if err != nil {
 		t.Fatalf("Callee send failed: %v", err)
 	}
@@ -333,7 +335,6 @@ func TestMediaRelayBlocking(t *testing.T) {
 	if err != nil || offerResp.Result != ng.ResultOK {
 		t.Fatalf("Offer failed: %v / %s", err, offerResp.ErrorReason)
 	}
-	callerLegPort := offerResp.Streams[0].LocalPort
 
 	calleeConn, _ := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
 	defer calleeConn.Close()
@@ -352,15 +353,17 @@ func TestMediaRelayBlocking(t *testing.T) {
 
 	time.Sleep(50 * time.Millisecond)
 
-	// Block media on the caller leg
+	calleeLegPort := answerResp.Streams[0].LocalPort
+
+	// Block media on the caller leg (drops packets FROM caller)
 	session := registry.GetSessionByTags("test-block", "from-block", "to-block")
 	session.CallerLeg.SetMediaBlocked(true)
 
-	// Send from caller → karl
+	// Send from caller → calleeLegPort (as in real signaling)
 	callerConn, _ := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
 	defer callerConn.Close()
 	pkt := buildRTPPacket(1, 160, 0x33333333, []byte{0xDD})
-	karlAddr, _ := net.ResolveUDPAddr("udp", fmt.Sprintf("127.0.0.1:%d", callerLegPort))
+	karlAddr, _ := net.ResolveUDPAddr("udp", fmt.Sprintf("127.0.0.1:%d", calleeLegPort))
 	callerConn.WriteToUDP(pkt, karlAddr)
 
 	// Callee should NOT receive anything (blocked)
@@ -402,7 +405,6 @@ func TestMediaRelayOnPacketHook(t *testing.T) {
 	if offerResp.Result != ng.ResultOK {
 		t.Fatalf("Offer failed: %s", offerResp.ErrorReason)
 	}
-	callerLegPort := offerResp.Streams[0].LocalPort
 
 	calleeConn, _ := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
 	defer calleeConn.Close()
@@ -422,15 +424,16 @@ func TestMediaRelayOnPacketHook(t *testing.T) {
 
 	time.Sleep(50 * time.Millisecond)
 
-	// Send a packet from caller
+	// Send a packet from caller → calleeLegPort (as in real signaling)
 	callerConn, _ := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
 	defer callerConn.Close()
 
+	calleeLegPort := answerResp.Streams[0].LocalPort
 	session := registry.GetSessionByTags("test-hook", "from-hook", "to-hook")
 	session.CallerLeg.SetRemoteAddr(net.ParseIP("127.0.0.1"), callerConn.LocalAddr().(*net.UDPAddr).Port)
 
 	pkt := buildRTPPacket(1, 160, 0x44444444, []byte{0xEE, 0xFF})
-	karlAddr, _ := net.ResolveUDPAddr("udp", fmt.Sprintf("127.0.0.1:%d", callerLegPort))
+	karlAddr, _ := net.ResolveUDPAddr("udp", fmt.Sprintf("127.0.0.1:%d", calleeLegPort))
 	callerConn.WriteToUDP(pkt, karlAddr)
 
 	// Wait for packet to be forwarded and hook to fire

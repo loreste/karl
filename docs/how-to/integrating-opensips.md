@@ -383,6 +383,7 @@ Common rtpengine_manage flags:
 | `record-call` | Enable recording |
 | `media-timeout=N` | Set media timeout (seconds) |
 | `direction=X` | Interface hint (provide twice: from, to) for internal/external IP selection |
+| `symmetric` | Symmetric RTP / port latching (recommended for NAT) |
 | `codec-strip-all` | Remove all codecs |
 | `codec-offer-X` | Offer codec X |
 

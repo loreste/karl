@@ -63,7 +63,9 @@ func (r *MediaRelay) Start() {
 		s.ID, caller.LocalIP, caller.LocalPort, callee.LocalIP, callee.LocalPort)
 }
 
-// readLoop reads from src leg's socket and forwards to dst leg's remote address.
+// readLoop reads from src leg's socket and forwards to src's remote address
+// via dst's socket. Packets arriving on src's socket come from dst's peer;
+// they are forwarded to src's peer (the other end of the call).
 func (r *MediaRelay) readLoop(src, dst *CallLeg) {
 	defer r.wg.Done()
 	defer func() {
@@ -76,11 +78,11 @@ func (r *MediaRelay) readLoop(src, dst *CallLeg) {
 	cryptoBuf := make([]byte, 1520) // extra space for SRTP auth tag
 	latched := false
 
-	// Read initial expected address from SDP (used by strict-source)
-	src.mu.Lock()
-	expectedIP := cloneIP(src.IP)
-	expectedPort := src.Port
-	src.mu.Unlock()
+	// Expected sender is dst's peer (address from SDP); used by strict-source.
+	dst.mu.Lock()
+	expectedIP := cloneIP(dst.IP)
+	expectedPort := dst.Port
+	dst.mu.Unlock()
 
 	for {
 		select {
@@ -106,7 +108,7 @@ func (r *MediaRelay) readLoop(src, dst *CallLeg) {
 		// --- NAT / source validation ---
 
 		// Strict source: reject packets not from the SDP-declared address
-		if src.StrictSource && !src.MediaHandover && remoteAddr != nil {
+		if src.StrictSource && remoteAddr != nil {
 			if expectedIP != nil && expectedPort != 0 {
 				if !remoteAddr.IP.Equal(expectedIP) || remoteAddr.Port != expectedPort {
 					continue // silently drop
@@ -114,45 +116,52 @@ func (r *MediaRelay) readLoop(src, dst *CallLeg) {
 			}
 		}
 
-		// Port latching / symmetric RTP: learn actual address from first packet
-		if (src.Symmetric || src.PortLatching) && remoteAddr != nil {
+		// Port latching / symmetric RTP: learn actual sender address.
+		// Store on dst so the OTHER readLoop (which forwards to dst's peer)
+		// uses the latched address.
+		if (dst.Symmetric || dst.PortLatching) && remoteAddr != nil {
 			if !latched {
-				src.mu.Lock()
-				src.IP = remoteAddr.IP
-				src.Port = remoteAddr.Port
-				src.mu.Unlock()
+				dst.mu.Lock()
+				dst.IP = remoteAddr.IP
+				dst.Port = remoteAddr.Port
+				dst.mu.Unlock()
 				latched = true
-			} else if src.MediaHandover {
+			} else if dst.MediaHandover {
 				// Media handover: allow re-latch when source changes
-				src.mu.Lock()
-				currentIP := src.IP
-				currentPort := src.Port
-				src.mu.Unlock()
+				dst.mu.Lock()
+				currentIP := dst.IP
+				currentPort := dst.Port
+				dst.mu.Unlock()
 				if !remoteAddr.IP.Equal(currentIP) || remoteAddr.Port != currentPort {
-					src.mu.Lock()
-					src.IP = remoteAddr.IP
-					src.Port = remoteAddr.Port
-					src.mu.Unlock()
+					dst.mu.Lock()
+					dst.IP = remoteAddr.IP
+					dst.Port = remoteAddr.Port
+					dst.mu.Unlock()
 					log.Printf("MediaRelay: media-handover re-latch for session %s: %s", r.session.ID, remoteAddr)
 				}
 			}
 		}
 
-		// Media blocking: drop silently
-		src.mu.Lock()
-		blocked := src.MediaBlocked
-		silenced := src.Silenced
-		src.mu.Unlock()
+		// Media blocking: check the actual sender's (dst's) flags.
+		// Snapshot Crypto pointers under lock to avoid racing with SetDTLSKeys.
+		dst.mu.Lock()
+		blocked := dst.MediaBlocked
+		silenced := dst.Silenced
+		dstCrypto := dst.Crypto
+		dst.mu.Unlock()
 		if blocked {
 			continue
 		}
 
-		// --- SRTP decryption (incoming from src peer) ---
+		src.mu.Lock()
+		srcCrypto := src.Crypto
+		src.mu.Unlock()
+
+		// --- SRTP decryption (incoming from dst's peer) ---
 		pkt := buf[:n]
-		if src.Crypto != nil && src.Crypto.DecryptCtx != nil && n >= 12 {
-			decrypted, decErr := src.Crypto.DecryptCtx.DecryptRTP(cryptoBuf[:0], pkt, nil)
+		if dstCrypto != nil && dstCrypto.DecryptCtx != nil && n >= 12 {
+			decrypted, decErr := dstCrypto.DecryptCtx.DecryptRTP(cryptoBuf[:0], pkt, nil)
 			if decErr != nil {
-				// Can't decrypt — drop packet
 				continue
 			}
 			pkt = decrypted
@@ -166,11 +175,11 @@ func (r *MediaRelay) readLoop(src, dst *CallLeg) {
 			}
 		}
 
-		// --- SRTP encryption (outgoing to dst peer) ---
-		if dst.Crypto != nil && dst.Crypto.EncryptCtx != nil && n >= 12 {
+		// --- SRTP encryption (outgoing to src's peer) ---
+		if srcCrypto != nil && srcCrypto.EncryptCtx != nil && n >= 12 {
 			var hdr rtp.Header
 			if _, parseErr := hdr.Unmarshal(pkt[:n]); parseErr == nil {
-				encrypted, encErr := dst.Crypto.EncryptCtx.EncryptRTP(cryptoBuf[:0], pkt[:n], &hdr)
+				encrypted, encErr := srcCrypto.EncryptCtx.EncryptRTP(cryptoBuf[:0], pkt[:n], &hdr)
 				if encErr == nil {
 					pkt = encrypted
 					n = len(encrypted)
@@ -178,20 +187,20 @@ func (r *MediaRelay) readLoop(src, dst *CallLeg) {
 			}
 		}
 
-		// Determine destination
-		dst.mu.Lock()
-		dstIP := dst.IP
-		dstPort := dst.Port
-		dst.mu.Unlock()
-		if dstIP == nil || dstPort == 0 {
+		// Forward to src's peer via dst's socket
+		src.mu.Lock()
+		fwdIP := src.IP
+		fwdPort := src.Port
+		src.mu.Unlock()
+		if fwdIP == nil || fwdPort == 0 {
 			continue
 		}
 
-		dstAddr := &net.UDPAddr{IP: dstIP, Port: dstPort}
+		fwdAddr := &net.UDPAddr{IP: fwdIP, Port: fwdPort}
 
-		_, writeErr := dst.Conn.WriteToUDP(pkt[:n], dstAddr)
+		_, writeErr := dst.Conn.WriteToUDP(pkt[:n], fwdAddr)
 		if writeErr != nil {
-			atomic.AddUint32(&src.PacketsLost, 1)
+			atomic.AddUint32(&dst.PacketsLost, 1)
 			continue
 		}
 
@@ -200,20 +209,22 @@ func (r *MediaRelay) readLoop(src, dst *CallLeg) {
 		atomic.AddUint64(&src.BytesRecv, uint64(n))
 		atomic.AddUint64(&dst.PacketsSent, 1)
 		atomic.AddUint64(&dst.BytesSent, uint64(n))
-		src.mu.Lock()
-		src.LastActivity = time.Now()
-		src.mu.Unlock()
+		dst.mu.Lock()
+		dst.LastActivity = time.Now()
+		dst.mu.Unlock()
 
-		// Packet hook (recording, metrics)
+		// Packet hook (recording, metrics) — dst is the actual sender
 		if r.OnPacket != nil {
 			hook := make([]byte, n)
 			copy(hook, pkt[:n])
-			r.OnPacket(r.session, src, hook)
+			r.OnPacket(r.session, dst, hook)
 		}
 	}
 }
 
 // rtcpReadLoop forwards RTCP packets between legs with optional SRTCP encrypt/decrypt.
+// Same direction logic as readLoop: packets on src's RTCP socket come from dst's peer
+// and are forwarded to src's peer via dst's RTCP socket.
 func (r *MediaRelay) rtcpReadLoop(src, dst *CallLeg) {
 	defer r.wg.Done()
 	defer func() {
@@ -248,35 +259,43 @@ func (r *MediaRelay) rtcpReadLoop(src, dst *CallLeg) {
 
 		pkt := buf[:n]
 
-		// SRTCP decryption
-		if src.Crypto != nil && src.Crypto.SRTCPDecryptCtx != nil && n >= 8 {
-			decrypted, decErr := src.Crypto.SRTCPDecryptCtx.DecryptRTCP(cryptoBuf[:0], pkt, nil)
+		// Snapshot Crypto pointers under lock
+		dst.mu.Lock()
+		dstCrypto := dst.Crypto
+		dst.mu.Unlock()
+		src.mu.Lock()
+		srcCrypto := src.Crypto
+		src.mu.Unlock()
+
+		// SRTCP decryption (from dst's peer)
+		if dstCrypto != nil && dstCrypto.SRTCPDecryptCtx != nil && n >= 8 {
+			decrypted, decErr := dstCrypto.SRTCPDecryptCtx.DecryptRTCP(cryptoBuf[:0], pkt, nil)
 			if decErr == nil {
 				pkt = decrypted
 				n = len(decrypted)
 			}
 		}
 
-		// SRTCP encryption
-		if dst.Crypto != nil && dst.Crypto.SRTCPEncryptCtx != nil && n >= 8 {
-			encrypted, encErr := dst.Crypto.SRTCPEncryptCtx.EncryptRTCP(cryptoBuf[:0], pkt[:n], nil)
+		// SRTCP encryption (to src's peer)
+		if srcCrypto != nil && srcCrypto.SRTCPEncryptCtx != nil && n >= 8 {
+			encrypted, encErr := srcCrypto.SRTCPEncryptCtx.EncryptRTCP(cryptoBuf[:0], pkt[:n], nil)
 			if encErr == nil {
 				pkt = encrypted
 				n = len(encrypted)
 			}
 		}
 
-		// Determine RTCP destination
-		dst.mu.Lock()
-		dstIP := dst.IP
-		dstRTCPPort := dst.RTCPPort
-		dst.mu.Unlock()
-		if dstIP == nil || dstRTCPPort == 0 {
+		// Forward to src's peer via dst's RTCP socket
+		src.mu.Lock()
+		fwdIP := src.IP
+		fwdRTCPPort := src.RTCPPort
+		src.mu.Unlock()
+		if fwdIP == nil || fwdRTCPPort == 0 {
 			continue
 		}
 
-		dstAddr := &net.UDPAddr{IP: dstIP, Port: dstRTCPPort}
-		dst.RTCPConn.WriteToUDP(pkt[:n], dstAddr)
+		fwdAddr := &net.UDPAddr{IP: fwdIP, Port: fwdRTCPPort}
+		dst.RTCPConn.WriteToUDP(pkt[:n], fwdAddr)
 	}
 }
 
@@ -317,10 +336,14 @@ func (r *MediaRelay) timeoutLoop(timeout time.Duration) {
 
 			if callerIdle && calleeIdle {
 				log.Printf("MediaRelay: media timeout for session %s", r.session.ID)
+				// Signal other goroutines to stop without waiting (avoids
+				// deadlock since we're inside a wg-tracked goroutine).
+				r.stopOnce.Do(func() { close(r.stopCh) })
+				// Run callback outside this goroutine so it can call
+				// Relay.Stop() → wg.Wait() without blocking on us.
 				if r.OnTimeout != nil {
-					r.OnTimeout(s)
+					go r.OnTimeout(s)
 				}
-				r.Stop()
 				return
 			}
 		}

@@ -275,6 +275,36 @@ End call recording.
 
 ---
 
+### siprec
+
+Inspect a SIPREC (RFC 7865/7866) recording session for a call.
+
+**Required Parameters**:
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `command` | string | `siprec` |
+| `call-id` | string | Call identifier |
+
+**Response** (when a SIPREC session exists):
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `siprec-session-id` | string | SIPREC session ID |
+| `call-id` | string | Call identifier |
+| `status` | string | `initial`, `active`, `paused`, `complete` or `failed` |
+| `start-time` | int | Unix timestamp of recording start |
+| `metadata-xml` | string | RFC 7865 recording metadata XML |
+
+**Example**:
+```
+d6:result2:ok14:siprec-session-id... 8:metadata-xml...eee
+```
+
+SIPREC sessions are started by the `start recording` command when the call was flagged with `SIPREC` (or `siprec`) in the offer/answer flags. Metadata collected from the call (`siprec-` prefixed metadata and session SIPREC metadata) is included in the session and is returned in the metadata XML.
+
+---
+
 ### block media
 
 Mute media in one or both directions.

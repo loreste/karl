@@ -719,7 +719,16 @@ func (h *AnswerHandler) writeSecurityAttributes(sb *strings.Builder, parsed *Par
 }
 
 // startMediaRelay creates and starts a MediaRelay for the session.
+// If a relay already exists (re-INVITE), it is stopped first.
 func (h *AnswerHandler) startMediaRelay(session *internal.MediaSession, flags *ng.ParsedFlags) {
+	// Stop existing relay to prevent goroutine/socket leaks on re-INVITE.
+	session.RLock()
+	oldRelay := session.Relay
+	session.RUnlock()
+	if oldRelay != nil {
+		oldRelay.Stop()
+	}
+
 	relay := internal.NewMediaRelay(session)
 
 	// Wire recording if enabled

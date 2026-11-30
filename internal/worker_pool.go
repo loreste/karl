@@ -372,27 +372,26 @@ type RTCPFeedbackHandler struct {
 	qualityMetrics prometheus.GaugeVec
 }
 
+// shared RTCP quality gauge registered once
+var rtcpQualityMetrics = prometheus.NewGaugeVec(
+	prometheus.GaugeOpts{
+		Namespace: "karl",
+		Subsystem: "rtcp",
+		Name:      "quality_metrics",
+		Help:      "RTCP quality metrics (packet loss, jitter, RTT)",
+	},
+	[]string{"ssrc", "metric"},
+)
+
+func init() { prometheus.MustRegister(rtcpQualityMetrics) }
+
 // NewRTCPFeedbackHandler creates a feedback handler for a specific SSRC
 func NewRTCPFeedbackHandler(ssrc uint32) *RTCPFeedbackHandler {
-	// Create the handler with metrics
-	handler := &RTCPFeedbackHandler{
-		ssrc:         ssrc,
-		lastFeedback: time.Now(),
-		qualityMetrics: *prometheus.NewGaugeVec(
-			prometheus.GaugeOpts{
-				Namespace: "karl",
-				Subsystem: "rtcp",
-				Name:      "quality_metrics",
-				Help:      "RTCP quality metrics (packet loss, jitter, RTT)",
-			},
-			[]string{"ssrc", "metric"},
-		),
+	return &RTCPFeedbackHandler{
+		ssrc:           ssrc,
+		lastFeedback:   time.Now(),
+		qualityMetrics: *rtcpQualityMetrics,
 	}
-
-	// Register with Prometheus
-	prometheus.MustRegister(&handler.qualityMetrics)
-
-	return handler
 }
 
 // HandleFeedback processes an RTCP feedback message

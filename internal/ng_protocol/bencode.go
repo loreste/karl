@@ -228,7 +228,7 @@ func (d *Decoder) decodeString() (string, error) {
 
 	d.pos += colonPos + 1
 
-	if d.pos+length > len(d.data) {
+	if length > len(d.data)-d.pos {
 		return "", ErrUnexpectedEnd
 	}
 

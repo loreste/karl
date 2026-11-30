@@ -2,6 +2,7 @@ package commands
 
 import (
 	"log"
+	"sync"
 	"time"
 
 	"karl/internal"
@@ -11,7 +12,8 @@ import (
 // DeleteHandler handles the delete command
 type DeleteHandler struct {
 	sessionRegistry *internal.SessionRegistry
-	pendingDeletes  map[string]*time.Timer
+	mu             sync.Mutex
+	pendingDeletes map[string]*time.Timer
 }
 
 // NewDeleteHandler creates a new delete handler
@@ -66,17 +68,19 @@ func (h *DeleteHandler) Handle(req *ng.NGRequest) (*ng.NGResponse, error) {
 		}
 	}
 
-	// If from-tag is specified, filter to matching sessions
+	// If from-tag is specified, filter to matching sessions.
+	// Match against either stored tag so a BYE from the callee (whose
+	// from-tag is the session's ToTag) still finds the session.
 	if req.FromTag != "" {
 		filtered := make([]*internal.MediaSession, 0)
 		for _, s := range sessions {
 			s.Lock()
-			if s.FromTag == req.FromTag {
-				if req.ToTag == "" || s.ToTag == req.ToTag {
-					filtered = append(filtered, s)
-				}
-			}
+			tagMatch := s.FromTag == req.FromTag || s.ToTag == req.FromTag
+			toOK := req.ToTag == "" || s.ToTag == req.ToTag || s.FromTag == req.ToTag
 			s.Unlock()
+			if tagMatch && toOK {
+				filtered = append(filtered, s)
+			}
 		}
 		sessions = filtered
 	}
@@ -198,6 +202,7 @@ func (h *DeleteHandler) DeleteBySessionID(sessionID string) error {
 func (h *DeleteHandler) handleDelayedDelete(req *ng.NGRequest, sessions []*internal.MediaSession, delaySeconds int) (*ng.NGResponse, error) {
 	delay := time.Duration(delaySeconds) * time.Second
 
+	h.mu.Lock()
 	for _, session := range sessions {
 		sessionID := session.ID
 
@@ -210,12 +215,15 @@ func (h *DeleteHandler) handleDelayedDelete(req *ng.NGRequest, sessions []*inter
 		h.pendingDeletes[sessionID] = time.AfterFunc(delay, func() {
 			_ = h.sessionRegistry.UpdateSessionState(sessionID, string(internal.SessionStateTerminated))
 			_ = h.sessionRegistry.DeleteSession(sessionID)
+			h.mu.Lock()
 			delete(h.pendingDeletes, sessionID)
+			h.mu.Unlock()
 			log.Printf("Delayed delete executed for session %s", sessionID)
 		})
 
 		log.Printf("Scheduled delayed delete for session %s in %d seconds", sessionID, delaySeconds)
 	}
+	h.mu.Unlock()
 
 	return &ng.NGResponse{
 		Result:  ng.ResultOK,
@@ -231,6 +239,8 @@ func (h *DeleteHandler) handleDelayedDelete(req *ng.NGRequest, sessions []*inter
 
 // CancelDelayedDelete cancels a pending delayed delete
 func (h *DeleteHandler) CancelDelayedDelete(sessionID string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	if timer, exists := h.pendingDeletes[sessionID]; exists {
 		timer.Stop()
 		delete(h.pendingDeletes, sessionID)

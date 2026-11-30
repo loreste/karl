@@ -45,6 +45,7 @@ type KarlServer struct {
 	recordingManager *recording.Manager
 	clusterManager   *internal.ClusterManager
 	hepExporter      *internal.HEPExporter
+	siprecRecorder   *internal.SIPRECRecorder
 }
 
 // NewKarlServer creates and initializes a new KarlServer instance
@@ -237,6 +238,12 @@ func (k *KarlServer) Shutdown() {
 		if err := k.ngListener.Stop(); err != nil {
 			log.Printf("⚠️ Error stopping NG listener: %v", err)
 		}
+	}
+
+	// Stop SIPREC recordings
+	if k.siprecRecorder != nil {
+		k.siprecRecorder.Close()
+		k.siprecRecorder = nil
 	}
 
 	// Stop RTCP handler

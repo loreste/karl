@@ -58,6 +58,9 @@ func (k *KarlServer) initializeServices() error {
 		log.Printf("Warning: Recording system not started: %v", err)
 	}
 
+	// Initialize SIPREC recorder (RFC 7865/7866)
+	k.initializeSIPREC()
+
 	// Initialize API endpoints
 	k.initializeAPIServer()
 
@@ -237,11 +240,16 @@ func (k *KarlServer) initializeNGSocketListener() error {
 		answerHandler.SetRecordingManager(k.recordingManager)
 	}
 
+	deleteHandler := commands.NewDeleteHandler(k.sessionRegistry)
+
 	k.ngListener.RegisterHandler(ng.CmdOffer, func(req *ng.NGRequest) (*ng.NGResponse, error) {
 		return offerHandler.Handle(req)
 	})
 	k.ngListener.RegisterHandler(ng.CmdAnswer, func(req *ng.NGRequest) (*ng.NGResponse, error) {
 		return answerHandler.Handle(req)
+	})
+	k.ngListener.RegisterHandler(ng.CmdDelete, func(req *ng.NGRequest) (*ng.NGResponse, error) {
+		return deleteHandler.Handle(req)
 	})
 
 	if err := k.ngListener.Start(); err != nil {
@@ -301,6 +309,38 @@ func (k *KarlServer) initializeRecording() error {
 	k.recordingManager = manager
 	log.Println("Recording system initialized")
 	return nil
+}
+
+// initializeSIPREC creates the SIPREC recorder and wires it into the NG socket listener
+func (k *KarlServer) initializeSIPREC() {
+	k.mu.RLock()
+	config := k.config
+	k.mu.RUnlock()
+
+	if config == nil || config.Recording == nil || !config.Recording.Enabled {
+		log.Println("SIPREC disabled in configuration")
+		return
+	}
+
+	k.siprecRecorder = internal.NewSIPRECRecorder(&internal.RecordingConfig{
+		Enabled:       config.Recording.Enabled,
+		BasePath:      config.Recording.BasePath,
+		Format:        config.Recording.Format,
+		Mode:          config.Recording.Mode,
+		SampleRate:    config.Recording.SampleRate,
+		BitsPerSample: config.Recording.BitsPerSample,
+		MaxFileSize:   config.Recording.MaxFileSize,
+		RetentionDays: config.Recording.RetentionDays,
+	})
+
+	k.mu.RLock()
+	ngListener := k.ngListener
+	k.mu.RUnlock()
+	if ngListener != nil {
+		ngListener.SetSIPRECRecorder(k.siprecRecorder)
+	}
+
+	log.Println("SIPREC recorder initialized")
 }
 
 // initializeDatabases initializes database connections

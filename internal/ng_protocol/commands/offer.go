@@ -244,6 +244,9 @@ func (h *OfferHandler) processOfferSDP(session *internal.MediaSession, sdp strin
 		callerLeg.IP = net.ParseIP(parsedSDP.ConnectionIP)
 		callerLeg.Port = parsedSDP.MediaPort
 		callerLeg.RTCPPort = parsedSDP.MediaPort + 1
+		if parsedSDP.RTCPPort > 0 {
+			callerLeg.RTCPPort = parsedSDP.RTCPPort
+		}
 	}
 
 	// Handle ICE based on flags
