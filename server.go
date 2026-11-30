@@ -70,7 +70,9 @@ func (k *KarlServer) Start() error {
 	}
 
 	// Create graceful shutdown manager (before services so they can wire into it)
-	k.shutdownMgr = internal.NewGracefulShutdownManager(internal.DefaultGracefulShutdownConfig())
+	shutdownCfg := internal.DefaultGracefulShutdownConfig()
+	shutdownCfg.DrainTimeout = time.Duration(k.config.GetShutdownConfig().DrainTimeoutSeconds) * time.Second
+	k.shutdownMgr = internal.NewGracefulShutdownManager(shutdownCfg)
 
 	// Set up signal handling
 	k.setupSignalHandler()
@@ -203,7 +205,7 @@ func (k *KarlServer) Shutdown() {
 		select {
 		case <-k.shutdownMgr.WaitForDrain():
 			log.Println("All calls drained")
-		case <-time.After(35 * time.Second):
+		case <-time.After(k.shutdownMgr.DrainTimeout()):
 			log.Println("Drain timeout reached, proceeding with shutdown")
 		}
 	}
