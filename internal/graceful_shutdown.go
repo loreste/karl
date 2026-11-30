@@ -145,6 +145,14 @@ func (m *GracefulShutdownManager) GetState() DrainState {
 	return DrainState(m.state.Load())
 }
 
+// DrainTimeout returns the configured drain timeout
+func (m *GracefulShutdownManager) DrainTimeout() time.Duration {
+	if m.config == nil {
+		return 30 * time.Second
+	}
+	return m.config.DrainTimeout
+}
+
 // IsDraining returns true if the server is draining
 func (m *GracefulShutdownManager) IsDraining() bool {
 	state := DrainState(m.state.Load())

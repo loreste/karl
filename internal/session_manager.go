@@ -225,6 +225,9 @@ type MediaSession struct {
 	SIPREC          bool
 	SIPRECMeta      map[string]string
 
+	// Media subscriptions (forked media, SIPREC SRS)
+	Subscriptions   map[string]*MediaSubscription
+
 	// Transcoding
 	TranscodeCodecs []string
 	AlwaysTranscode bool
@@ -310,6 +313,7 @@ type SessionRegistry struct {
 	maxSessions    int
 	onSessionCreate func(*MediaSession)
 	onSessionEnd    func(*MediaSession)
+	creationGate    func() bool
 	nextMediaPort  atomic.Int32 // hint for AllocateMediaPorts to avoid scanning from bottom
 }
 
@@ -338,6 +342,14 @@ func NewSessionRegistry(sessionTTL time.Duration, opts ...func(*SessionRegistry)
 // WithMaxSessions sets the maximum number of concurrent sessions.
 func WithMaxSessions(max int) func(*SessionRegistry) {
 	return func(sr *SessionRegistry) { sr.maxSessions = max }
+}
+
+// SetSessionCreationGate sets a gate that decides whether new sessions may
+// be created. When the gate returns false, CreateSession returns nil.
+func (sr *SessionRegistry) SetSessionCreationGate(gate func() bool) {
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	sr.creationGate = gate
 }
 
 // SetOnSessionCreate sets the callback for session creation.
@@ -393,9 +405,16 @@ func (sr *SessionRegistry) cleanupStaleSessions() {
 	}
 }
 
-// CreateSession creates a new media session. Returns nil if max sessions reached.
+// CreateSession creates a new media session. Returns nil if the creation
+// gate refuses new sessions (e.g. during graceful drain) or the max session
+// limit is reached.
 func (sr *SessionRegistry) CreateSession(callID, fromTag string) *MediaSession {
 	sr.mu.Lock()
+
+	if sr.creationGate != nil && !sr.creationGate() {
+		sr.mu.Unlock()
+		return nil
+	}
 
 	if sr.maxSessions > 0 && len(sr.sessions) >= sr.maxSessions {
 		sr.mu.Unlock()
@@ -413,6 +432,7 @@ func (sr *SessionRegistry) CreateSession(callID, fromTag string) *MediaSession {
 		Flags:        make(map[string]bool),
 		Metadata:     make(map[string]string),
 		SIPRECMeta:    make(map[string]string),
+		Subscriptions: make(map[string]*MediaSubscription),
 		ExtraStreams:  make(map[int]*StreamPair),
 		CreatedAt:    time.Now(),
 		UpdatedAt:    time.Now(),
@@ -663,6 +683,18 @@ func (sr *SessionRegistry) removeIndexesLocked(session *MediaSession) {
 func cleanupSessionResources(session *MediaSession) {
 	if session.Relay != nil {
 		session.Relay.Stop()
+	}
+
+	// Stop any forked media subscriptions (SIPREC SRS forks)
+	session.mu.Lock()
+	subs := make([]*MediaSubscription, 0, len(session.Subscriptions))
+	for _, sub := range session.Subscriptions {
+		subs = append(subs, sub)
+	}
+	session.Subscriptions = nil
+	session.mu.Unlock()
+	for _, sub := range subs {
+		sub.Stop(nil)
 	}
 	for _, sp := range session.ExtraStreams {
 		if sp.Relay != nil {

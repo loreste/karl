@@ -14,7 +14,6 @@ const (
 	hepHeaderLen  = 6 // "HEP3" + length (2 bytes)
 	hepProtoSIP   = 0x01
 	hepProtoRTCP  = 0x05
-	hepProtoLog   = 0x64
 
 	// Chunk type IDs
 	chunkIPProtoFamily = 0x0001
@@ -48,17 +47,39 @@ type HEPExporter struct {
 	mu     sync.Mutex
 }
 
-// NewHEPExporter creates and connects a HEP exporter.
+// NewHEPExporter creates a HEP exporter. The connection to Homer is established
+// lazily on first send (or re-established after a failure), so a Homer outage
+// at startup does not disable capture until the process restarts.
 func NewHEPExporter(config HEPConfig) (*HEPExporter, error) {
-	proto := config.Proto
+	if config.ServerAddr == "" {
+		return nil, fmt.Errorf("HEP server address is required")
+	}
+	return &HEPExporter{config: config}, nil
+}
+
+// connect establishes the underlying connection to Homer. For UDP this is a
+// lightweight resolve — no handshake — so it succeeds even if Homer is
+// unreachable, letting sends fail at write time and redial later.
+func (h *HEPExporter) connect() error {
+	proto := h.config.Proto
 	if proto == "" {
 		proto = "udp"
 	}
-	conn, err := net.DialTimeout(proto, config.ServerAddr, 5*time.Second)
+	conn, err := net.DialTimeout(proto, h.config.ServerAddr, 5*time.Second)
 	if err != nil {
-		return nil, err
+		return fmt.Errorf("HEP connect failed: %w", err)
 	}
-	return &HEPExporter{config: config, conn: conn}, nil
+	h.conn = conn
+	return nil
+}
+
+// ensureConnected returns an error if no live connection is currently
+// established (after one attempt to re-establish it).
+func (h *HEPExporter) ensureConnected() error {
+	if h.conn != nil {
+		return nil
+	}
+	return h.connect()
 }
 
 // SendSIP sends a SIP message as HEPv3.
@@ -118,8 +139,28 @@ func (h *HEPExporter) send(srcIP, dstIP net.IP, srcPort, dstPort uint16, protoTy
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	_, err := h.conn.Write(msg)
-	return err
+
+	// Reconnect at most once per send — transient failures are expected
+	// and should not block the call path.
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := h.ensureConnected(); err != nil {
+			return err
+		}
+
+		_, err := h.conn.Write(msg)
+		if err == nil {
+			return nil
+		}
+
+		// Connection is dead or write failed — drop it and retry once
+		lastErr = err
+		if h.conn != nil {
+			h.conn.Close()
+			h.conn = nil
+		}
+	}
+	return lastErr
 }
 
 // Close closes the HEP connection.
@@ -127,7 +168,9 @@ func (h *HEPExporter) Close() error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.conn != nil {
-		return h.conn.Close()
+		err := h.conn.Close()
+		h.conn = nil
+		return err
 	}
 	return nil
 }

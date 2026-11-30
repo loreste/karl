@@ -28,6 +28,10 @@ const (
 	CmdPlayMedia      = "play media"
 	CmdStopMedia      = "stop media"
 	CmdSIPREC         = "siprec"
+	// Subscription commands (SIPREC / forked media)
+	CmdSubscribeRequest = "subscribe request"
+	CmdSubscribeAnswer  = "subscribe answer"
+	CmdUnsubscribe      = "unsubscribe"
 )
 
 // Result codes for NG protocol responses
@@ -96,6 +100,7 @@ type NGRequest struct {
 	Transport        string
 	MediaAddress     string
 	AddressFamily    string
+	FromTags         []string
 
 	// Recording options
 	RecordCall      bool

@@ -305,6 +305,69 @@ SIPREC sessions are started by the `start recording` command when the call was f
 
 ---
 
+### subscribe request
+
+Request a forked media subscription to one or more call participants (used by
+SIPREC / SRS forking media to an external recording server).
+
+**Required Parameters**:
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `command` | string | `subscribe request` |
+| `call-id` | string | Call identifier |
+
+**Optional Parameters**:
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `from-tag` | string | Select source participant (single) |
+| `from-tags` | list | Select source participants (multiple) |
+| `all` | flag | Select every participant |
+| `to-tag` | string | Tag for the new subscription (generated if absent) |
+| `set-label` | string | Label for the subscription |
+
+**Response**: `ok` + `sdp` (sendonly offer SDP advertising the subscription),
+`to-tag` (the subscription's tag) and `from-tags` (the selected source legs' tags).
+
+Re-requesting an existing `to-tag` first removes the existing subscription.
+
+---
+
+### subscribe answer
+
+Answer a `subscribe request`. Media from the selected source legs starts
+flowing to the endpoint given in this answer's SDP.
+
+**Required Parameters**:
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `command` | string | `subscribe answer` |
+| `call-id` | string | Call identifier |
+| `to-tag` | string | Subscription tag (from the `subscribe request` reply) |
+| `sdp` | string | Answer SDP (the sink endpoint) |
+
+**Response**: `ok` or `error`.
+
+---
+
+### unsubscribe
+
+Stop an established subscription.
+
+**Required Parameters**:
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `command` | string | `unsubscribe` |
+| `call-id` | string | Call identifier |
+| `to-tag` | string | Subscription tag |
+
+**Response**: `ok` or `error`.
+
+---
+
 ### block media
 
 Mute media in one or both directions.

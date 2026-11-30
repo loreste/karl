@@ -150,8 +150,15 @@ func (k *KarlServer) initializeSessionRegistry() error {
 	// Track session lifecycle for graceful shutdown drain and metrics.
 	if k.shutdownMgr != nil {
 		mgr := k.shutdownMgr
+		// Reject new sessions once the drain starts instead of letting them be
+		// created (and then double-counted) mid-drain.
+		k.sessionRegistry.SetSessionCreationGate(func() bool {
+			return mgr.IsAcceptingConnections()
+		})
 		k.sessionRegistry.SetOnSessionCreate(func(_ *internal.MediaSession) {
-			mgr.IncrementConnections()
+			// Gate could refuse creation concurrently; IncrementConnections
+			// returning false means the session must not be counted.
+			_ = mgr.IncrementConnections()
 		})
 	}
 
@@ -246,11 +253,6 @@ func (k *KarlServer) initializeNGSocketListener() error {
 
 	k.ngListener = internal.NewNGSocketListener(config, k.sessionRegistry)
 
-	// Wire HEP/Homer SIP export into the listener if configured
-	if hepExporter != nil {
-		k.ngListener.SetHEPExporter(hepExporter)
-	}
-
 	// Wire the proper commands/ handlers (offer, answer) which create real
 	// CallLegs with UDP sockets and start MediaRelay for forwarding.
 	offerHandler := commands.NewOfferHandler(k.sessionRegistry, config)
@@ -267,6 +269,18 @@ func (k *KarlServer) initializeNGSocketListener() error {
 	}
 
 	deleteHandler := commands.NewDeleteHandler(k.sessionRegistry)
+
+	// Subscription (SIPREC fork) handlers
+	subHandler := commands.NewSubscriptionHandler(k.sessionRegistry, config)
+	k.ngListener.RegisterHandler(ng.CmdSubscribeRequest, func(req *ng.NGRequest) (*ng.NGResponse, error) {
+		return subHandler.HandleSubscribeRequest(req)
+	})
+	k.ngListener.RegisterHandler(ng.CmdSubscribeAnswer, func(req *ng.NGRequest) (*ng.NGResponse, error) {
+		return subHandler.HandleSubscribeAnswer(req)
+	})
+	k.ngListener.RegisterHandler(ng.CmdUnsubscribe, func(req *ng.NGRequest) (*ng.NGResponse, error) {
+		return subHandler.HandleUnsubscribe(req)
+	})
 
 	k.ngListener.RegisterHandler(ng.CmdOffer, func(req *ng.NGRequest) (*ng.NGResponse, error) {
 		return offerHandler.Handle(req)

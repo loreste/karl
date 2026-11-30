@@ -177,7 +177,7 @@ func TestAsyncRecorder_MaxBufferedBytes(t *testing.T) {
 
 	config := &AsyncRecordingConfig{
 		QueueSize:        10000,
-		NumWorkers:       1,
+		NumWorkers:       0, // No drain — the limit must be visibly exceeded
 		BatchSize:        1000,
 		FlushInterval:    time.Hour,
 		MaxBufferedBytes: 1000, // Small limit

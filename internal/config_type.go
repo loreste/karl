@@ -137,6 +137,11 @@ type RecordingConfig struct {
 	RetentionDays int    `json:"retention_days"` // Days to keep recordings
 }
 
+// ShutdownConfig defines graceful shutdown settings
+type ShutdownConfig struct {
+	DrainTimeoutSeconds int `json:"drain_timeout_seconds"` // Max time to wait for calls to drain
+}
+
 // APIConfig defines REST API settings
 type APIConfig struct {
 	Enabled         bool   `json:"enabled"`
@@ -208,6 +213,7 @@ type Config struct {
 	FEC           *FECConfig          `json:"fec"`
 	HEP           *HEPConfig          `json:"hep"`
 	Cluster       *ClusterConfigJSON  `json:"cluster"`
+	Shutdown      *ShutdownConfig     `json:"shutdown"`
 }
 
 // ClusterConfigJSON is the JSON-serializable cluster configuration.
@@ -218,6 +224,16 @@ type ClusterConfigJSON struct {
 	QuorumSize        int    `json:"quorum_size"`
 	ReplicationFactor int    `json:"replication_factor"`
 	EnableFencing     bool   `json:"enable_fencing"`
+}
+
+// GetShutdownConfig returns shutdown config with defaults
+func (c *Config) GetShutdownConfig() *ShutdownConfig {
+	if c.Shutdown == nil || c.Shutdown.DrainTimeoutSeconds <= 0 {
+		return &ShutdownConfig{
+			DrainTimeoutSeconds: 30,
+		}
+	}
+	return c.Shutdown
 }
 
 // GetNGProtocolConfig returns NG protocol config with defaults

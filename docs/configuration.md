@@ -644,7 +644,14 @@ Controls quality alerting thresholds.
 
 ### HEP / Homer
 
-Controls the HEPv3 exporter for sending SIP and RTCP packets to a Homer capture server.
+Controls the HEPv3 exporter for sending RTCP packets to a Homer capture server.
+RTCP packets forwarded between legs in the media relay are exported with the
+Call-ID as the correlation ID. SIP traffic is not captured by Karl — for a
+full capture, let the SIP proxy send SIP to Homer (e.g. via Kamailio/OpenSIPS).
+
+The connection is lazily established on first send and re-established
+automatically after failures, so a Homer outage at startup does not disable
+capture until restart.
 
 ```json
 {
@@ -663,6 +670,25 @@ Controls the HEPv3 exporter for sending SIP and RTCP packets to a Homer capture 
 | `hep_server` | string | | Homer capture server address (host:port) |
 | `hep_capture_id` | int | `0` | Capture agent ID sent in HEP packets |
 | `hep_proto` | string | `udp` | Transport protocol to Homer (`udp` or `tcp`) |
+
+### Graceful Shutdown
+
+Controls graceful shutdown behaviour. On SIGTERM, Karl marks itself unhealthy
+and rejects new offers, then drains active calls for up to `drain_timeout_seconds`
+before terminating. **Set `drain_timeout_seconds` shorter than the pod's
+`terminationGracePeriodSeconds`**; otherwise in-flight calls will be cut off.
+
+```json
+{
+  "shutdown": {
+    "drain_timeout_seconds": 60
+  }
+}
+```
+
+| Setting | Type | Default | Description |
+|---------|------|---------|-------------|
+| `drain_timeout_seconds` | int | `30` | Max time to wait for calls to drain before teardown |
 
 ### Cluster
 

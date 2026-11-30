@@ -23,6 +23,11 @@ type MediaRelay struct {
 	// receiver is the leg whose peer will receive the forwarded packet;
 	// remote is the observed source address of the received packet (may be nil).
 	OnRTCP func(session *MediaSession, sender, receiver *CallLeg, payload []byte, remote *net.UDPAddr)
+
+	// listeners are fanout hooks invoked for each forwarded packet.
+	// The listener is called for the sender leg's packets only.
+	listenersMu sync.RWMutex
+	listeners   []SubscriptionListener
 }
 
 // NewMediaRelay creates a relay for the given session.
@@ -30,6 +35,57 @@ func NewMediaRelay(session *MediaSession) *MediaRelay {
 	return &MediaRelay{
 		session: session,
 		stopCh:  make(chan struct{}),
+	}
+}
+
+// SubscriptionListener is invoked for each successfully forwarded packet.
+// sender is the leg whose peer originated the packet.
+type SubscriptionListener struct {
+	ID  string // unique id (e.g. the subscription tag) — used for removal
+	Fn  func(session *MediaSession, sender *CallLeg, payload []byte)
+}
+
+// AddMediaListener registers a fanout listener for forwarded packets.
+// The listener is only invoked after the packet has been forwarded
+// successfully.
+func (r *MediaRelay) AddMediaListener(id string, fn func(session *MediaSession, sender *CallLeg, payload []byte)) {
+	if fn == nil || id == "" {
+		return
+	}
+	r.listenersMu.Lock()
+	defer r.listenersMu.Unlock()
+	r.listeners = append(r.listeners, SubscriptionListener{ID: id, Fn: fn})
+}
+
+// HasMediaListeners returns true if any fanout listeners are registered.
+func (r *MediaRelay) HasMediaListeners() bool {
+	r.listenersMu.RLock()
+	defer r.listenersMu.RUnlock()
+	return len(r.listeners) > 0
+}
+
+// RemoveMediaListener removes a fanout listener by id (idempotent).
+func (r *MediaRelay) RemoveMediaListener(id string) {
+	r.listenersMu.Lock()
+	defer r.listenersMu.Unlock()
+	for i, existing := range r.listeners {
+		if existing.ID == id {
+			r.listeners = append(r.listeners[:i], r.listeners[i+1:]...)
+			return
+		}
+	}
+}
+
+// DispatchSubscriptionListeners invokes the fanout listeners with the given
+// sender leg and packet payload.
+func (r *MediaRelay) DispatchSubscriptionListeners(sender *CallLeg, payload []byte) {
+	r.listenersMu.RLock()
+	listeners := make([]SubscriptionListener, len(r.listeners))
+	copy(listeners, r.listeners)
+	r.listenersMu.RUnlock()
+
+	for _, l := range listeners {
+		l.Fn(r.session, sender, payload)
 	}
 }
 
@@ -224,6 +280,13 @@ func (r *MediaRelay) readLoop(src, dst *CallLeg) {
 			copy(hook, pkt[:n])
 			r.OnPacket(r.session, dst, hook)
 		}
+
+		// Subscription fanout (SIPREC subscribe)
+		if r.HasMediaListeners() {
+			hook := make([]byte, n)
+			copy(hook, pkt[:n])
+			r.DispatchSubscriptionListeners(dst, hook)
+		}
 	}
 }
 
@@ -310,6 +373,13 @@ func (r *MediaRelay) rtcpReadLoop(src, dst *CallLeg) {
 			hook := make([]byte, n)
 			copy(hook, pkt[:n])
 			r.OnRTCP(r.session, dst, src, hook, remoteAddr)
+		}
+
+		// Subscription fanout (SIPREC subscribe) — RTCP too
+		if r.HasMediaListeners() {
+			hook := make([]byte, n)
+			copy(hook, pkt[:n])
+			r.DispatchSubscriptionListeners(dst, hook)
 		}
 	}
 }

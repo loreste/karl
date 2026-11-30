@@ -107,6 +107,15 @@ func (m *NGMessage) ToRequest() (*NGRequest, error) {
 		}
 	}
 
+	// Parse from-tags list (for subscription commands)
+	if fromTags := DictGetList(m.Data, "from-tags"); fromTags != nil {
+		for _, t := range fromTags {
+			if s, ok := t.(string); ok {
+				req.FromTags = append(req.FromTags, s)
+			}
+		}
+	}
+
 	// Parse ICE options
 	req.ICE = DictGetString(m.Data, "ICE")
 
