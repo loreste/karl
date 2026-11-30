@@ -575,7 +575,7 @@ func (sr *SessionRegistry) SetCallerLeg(sessionID string, leg *CallLeg) error {
 	session.mu.Unlock()
 
 	if oldLeg != nil && oldLeg != leg {
-		closeCallLeg(oldLeg)
+		closeCallLegExcept(oldLeg, leg)
 	}
 
 	return nil
@@ -604,7 +604,7 @@ func (sr *SessionRegistry) SetCalleeLeg(sessionID string, leg *CallLeg) error {
 	session.mu.Unlock()
 
 	if oldLeg != nil && oldLeg != leg {
-		closeCallLeg(oldLeg)
+		closeCallLegExcept(oldLeg, leg)
 	}
 
 	return nil
@@ -711,6 +711,20 @@ func cleanupSessionResources(session *MediaSession) {
 		closeCallLeg(leg)
 	}
 	session.mu.Unlock()
+}
+
+// closeCallLegExcept closes an old leg's resources, skipping any sockets
+// that the new leg is reusing (re-INVITE port reuse).
+func closeCallLegExcept(old, keep *CallLeg) {
+	if old.ICEAgent != nil {
+		old.ICEAgent.Close()
+	}
+	if old.Conn != nil && (keep == nil || old.Conn != keep.Conn) {
+		old.Conn.Close()
+	}
+	if old.RTCPConn != nil && (keep == nil || old.RTCPConn != keep.RTCPConn) {
+		old.RTCPConn.Close()
+	}
 }
 
 // closeCallLeg closes a leg's sockets and ICE agent.

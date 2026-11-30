@@ -42,24 +42,61 @@ func NewSubscriptionHandler(registry *internal.SessionRegistry, config *internal
 	}
 }
 
+// findSessions returns the sessions for the call, or nil if not found.
+func (h *SubscriptionHandler) findSessions(callID string) ([]*internal.MediaSession, *ng.NGResponse) {
+	sessions := h.sessionRegistry.GetSessionByCallID(callID)
+	if len(sessions) == 0 {
+		return nil, &ng.NGResponse{
+			Result:      ng.ResultError,
+			ErrorReason: ng.ErrReasonNotFound,
+		}
+	}
+	return sessions, nil
+}
+
+// subscriptionByTag locates the subscription with the given to-tag across
+// the sessions of the call and returns it and its owning session.
+func (h *SubscriptionHandler) subscriptionByTag(sessions []*internal.MediaSession, toTag string) (*internal.MediaSession, *internal.MediaSubscription) {
+	for _, s := range sessions {
+		s.Lock()
+		sub := s.Subscriptions[toTag]
+		s.Unlock()
+		if sub != nil {
+			return s, sub
+		}
+	}
+	return nil, nil
+}
+
+// missingParam builds the standard missing-parameter error response.
+func missingParam(param string) *ng.NGResponse {
+	return &ng.NGResponse{
+		Result:      ng.ResultError,
+		ErrorReason: ng.ErrReasonMissingParam + ": " + param,
+	}
+}
+
+// okResponse builds the standard ok response for the command.
+func okResponse(callID, toTag string) *ng.NGResponse {
+	return &ng.NGResponse{
+		Result: ng.ResultOK,
+		CallID: callID,
+		ToTag:  toTag,
+	}
+}
+
 // HandleSubscribeRequest handles the "subscribe request" command.
 func (h *SubscriptionHandler) HandleSubscribeRequest(req *ng.NGRequest) (*ng.NGResponse, error) {
 	if req.CallID == "" {
-		return &ng.NGResponse{
-			Result:      ng.ResultError,
-			ErrorReason: ng.ErrReasonMissingParam + ": call-id",
-		}, nil
+		return missingParam("call-id"), nil
 	}
 
 	flags := ng.ParseFlags(req.Flags)
 
 	// Find the selected legs in the first matching session.
-	sessions := h.sessionRegistry.GetSessionByCallID(req.CallID)
-	if len(sessions) == 0 {
-		return &ng.NGResponse{
-			Result:      ng.ResultError,
-			ErrorReason: ng.ErrReasonNotFound,
-		}, nil
+	sessions, errResp := h.findSessions(req.CallID)
+	if sessions == nil {
+		return errResp, nil
 	}
 
 	type sourceRef struct {
@@ -82,10 +119,7 @@ func (h *SubscriptionHandler) HandleSubscribeRequest(req *ng.NGRequest) (*ng.NGR
 			tags = []string{req.FromTag}
 		}
 		if len(tags) == 0 {
-			return &ng.NGResponse{
-				Result:      ng.ResultError,
-				ErrorReason: ng.ErrReasonMissingParam + ": from-tag or from-tags",
-			}, nil
+			return missingParam("from-tag or from-tags"), nil
 		}
 		for _, t := range tags {
 			if session.CallerLeg != nil && (strings.EqualFold(session.CallerLeg.Tag, t) || session.FromTag == t) {
@@ -156,7 +190,7 @@ func (h *SubscriptionHandler) HandleSubscribeRequest(req *ng.NGRequest) (*ng.NGR
 		FromTag: req.FromTag,
 		ToTag:   toTag,
 		Extra: map[string]interface{}{
-			"from-tags": sourceTags,
+			"from-tags": stringsToIface(sourceTags),
 			"to-tag":    toTag,
 		},
 	}, nil
@@ -165,53 +199,28 @@ func (h *SubscriptionHandler) HandleSubscribeRequest(req *ng.NGRequest) (*ng.NGR
 // HandleSubscribeAnswer handles the "subscribe answer" command.
 func (h *SubscriptionHandler) HandleSubscribeAnswer(req *ng.NGRequest) (*ng.NGResponse, error) {
 	if req.CallID == "" {
-		return &ng.NGResponse{
-			Result:      ng.ResultError,
-			ErrorReason: ng.ErrReasonMissingParam + ": call-id",
-		}, nil
+		return missingParam("call-id"), nil
 	}
 	if req.ToTag == "" {
-		return &ng.NGResponse{
-			Result:      ng.ResultError,
-			ErrorReason: ng.ErrReasonMissingParam + ": to-tag",
-		}, nil
+		return missingParam("to-tag"), nil
 	}
 	if req.SDP == "" {
-		return &ng.NGResponse{
-			Result:      ng.ResultError,
-			ErrorReason: ng.ErrReasonMissingParam + ": sdp",
-		}, nil
+		return missingParam("sdp"), nil
 	}
 
-	sessions := h.sessionRegistry.GetSessionByCallID(req.CallID)
-	if len(sessions) == 0 {
-		return &ng.NGResponse{
-			Result:      ng.ResultError,
-			ErrorReason: ng.ErrReasonNotFound,
-		}, nil
+	sessions, errResp := h.findSessions(req.CallID)
+	if sessions == nil {
+		return errResp, nil
 	}
 
-	var session *internal.MediaSession
-	var sub *internal.MediaSubscription
-	for _, s := range sessions {
-		s.Lock()
-		if s.Subscriptions != nil {
-			if candidate := s.Subscriptions[req.ToTag]; candidate != nil {
-				session = s
-				sub = candidate
-			}
-		}
-		s.Unlock()
-		if sub != nil {
-			break
-		}
-	}
-	if sub == nil {
+	session, subForTag := h.subscriptionByTag(sessions, req.ToTag)
+	if subForTag == nil {
 		return &ng.NGResponse{
 			Result:      ng.ResultError,
 			ErrorReason: "subscription not found: " + req.ToTag,
 		}, nil
 	}
+	sub := subForTag
 
 	// Parse the sink's answer SDP
 	parsedSDP, err := h.sdpProcessor.Parse(req.SDP)
@@ -257,46 +266,31 @@ func (h *SubscriptionHandler) HandleSubscribeAnswer(req *ng.NGRequest) (*ng.NGRe
 // HandleUnsubscribe handles the "unsubscribe" command.
 func (h *SubscriptionHandler) HandleUnsubscribe(req *ng.NGRequest) (*ng.NGResponse, error) {
 	if req.CallID == "" {
-		return &ng.NGResponse{
-			Result:      ng.ResultError,
-			ErrorReason: ng.ErrReasonMissingParam + ": call-id",
-		}, nil
+		return missingParam("call-id"), nil
 	}
 	if req.ToTag == "" {
+		return missingParam("to-tag"), nil
+	}
+
+	sessions, errResp := h.findSessions(req.CallID)
+	if sessions == nil {
+		return errResp, nil
+	}
+
+	session, sub := h.subscriptionByTag(sessions, req.ToTag)
+	if sub == nil {
 		return &ng.NGResponse{
 			Result:      ng.ResultError,
-			ErrorReason: ng.ErrReasonMissingParam + ": to-tag",
+			ErrorReason: "subscription not found: " + req.ToTag,
 		}, nil
 	}
 
-	sessions := h.sessionRegistry.GetSessionByCallID(req.CallID)
-	if len(sessions) == 0 {
-		return &ng.NGResponse{
-			Result:      ng.ResultError,
-			ErrorReason: ng.ErrReasonNotFound,
-		}, nil
-	}
+	session.Lock()
+	delete(session.Subscriptions, req.ToTag)
+	session.Unlock()
+	sub.Stop(session)
 
-	for _, s := range sessions {
-		s.Lock()
-		sub := s.Subscriptions[req.ToTag]
-		if sub != nil {
-			delete(s.Subscriptions, req.ToTag)
-			s.Unlock()
-			sub.Stop(s)
-			return &ng.NGResponse{
-				Result: ng.ResultOK,
-				CallID: req.CallID,
-				ToTag:  req.ToTag,
-			}, nil
-		}
-		s.Unlock()
-	}
-
-	return &ng.NGResponse{
-		Result:      ng.ResultError,
-		ErrorReason: "subscription not found: " + req.ToTag,
-	}, nil
+	return okResponse(req.CallID, req.ToTag), nil
 }
 
 // codecsToInternal converts the commands-local CodecInfo from SDP parsing
@@ -342,4 +336,13 @@ func validateAnswerCodecs(sub *internal.MediaSubscription, answerCodecs []intern
 		}
 	}
 	return nil
+}
+
+// stringsToIface converts []string to []interface{} for bencode encoding.
+func stringsToIface(ss []string) []interface{} {
+	out := make([]interface{}, len(ss))
+	for i, s := range ss {
+		out[i] = s
+	}
+	return out
 }

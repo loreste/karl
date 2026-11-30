@@ -11,8 +11,9 @@ import (
 	ng "karl/internal/ng_protocol"
 )
 
-// startSubscribeFlow drives offer → answer to create a live session and
-// returns the registry, config and session.
+// ---------- shared fixtures ----------
+
+// startSubscribeFlow drives offer → answer to create a live session.
 func startSubscribeFlow(t *testing.T) (*internal.SessionRegistry, *internal.Config) {
 	t.Helper()
 
@@ -63,6 +64,67 @@ func listenUDP(t *testing.T) (*net.UDPConn, int) {
 	}
 	return conn, conn.LocalAddr().(*net.UDPAddr).Port
 }
+
+// sendOnlyOfferSDP builds the sendonly offer SDP the subscription handler
+// returns to the sink.
+func pcmAnswerSDP(port int) string {
+	return fmt.Sprintf(
+		"v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio %d RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n",
+		port,
+	)
+}
+
+// subscribeToAll requests a fork of the whole call through the handler.
+func subscribeToAll(t *testing.T, handler *SubscriptionHandler, toTag string) {
+	t.Helper()
+	resp, err := handler.HandleSubscribeRequest(&ng.NGRequest{
+		CallID: "test-subscribe",
+		ToTag:  toTag,
+		Flags:  []string{"all"},
+	})
+	if err != nil {
+		t.Fatalf("HandleSubscribeRequest returned error: %v", err)
+	}
+	if resp.Result != ng.ResultOK {
+		t.Fatalf("subscribe request not OK: %s (reason: %s)", resp.Result, resp.ErrorReason)
+	}
+}
+
+// subscribeToSink performs the full subscribe request → answer flow and
+// returns the registry, handler, sink socket/port and the subscription.
+func subscribeToSink(t *testing.T, toTag string) (*internal.SessionRegistry, *SubscriptionHandler, *net.UDPConn, int, *internal.MediaSubscription) {
+	t.Helper()
+
+	registry, config := startSubscribeFlow(t)
+	handler := NewSubscriptionHandler(registry, config)
+	subscribeToAll(t, handler, toTag)
+
+	sinkConn, sinkPort := listenUDP(t)
+
+	resp, err := handler.HandleSubscribeAnswer(&ng.NGRequest{
+		CallID: "test-subscribe",
+		ToTag:  toTag,
+		SDP:    pcmAnswerSDP(sinkPort),
+	})
+	if err != nil {
+		t.Fatalf("subscribe answer returned error: %v", err)
+	}
+	if resp.Result != ng.ResultOK {
+		t.Fatalf("subscribe answer not OK: %s (reason: %s)", resp.Result, resp.ErrorReason)
+	}
+
+	session := registry.GetSessionByCallID("test-subscribe")[0]
+	session.Lock()
+	sub := session.Subscriptions[toTag]
+	session.Unlock()
+	if sub == nil {
+		t.Fatal("subscription disappeared after answer")
+	}
+
+	return registry, handler, sinkConn, sinkPort, sub
+}
+
+// ---------- tests ----------
 
 func TestSubscribeRequestCreatesOffer(t *testing.T) {
 	registry, config := startSubscribeFlow(t)
@@ -128,54 +190,10 @@ func TestSubscribeRequestCreatesOffer(t *testing.T) {
 }
 
 func TestSubscribeAnswerForwardsMediaToSink(t *testing.T) {
-	registry, config := startSubscribeFlow(t)
+	registry, _, sinkConn, sinkPort, sub := subscribeToSink(t, "sub-sink")
 	defer registry.Stop()
-
-	handler := NewSubscriptionHandler(registry, config)
-
-	// Subscribe to both legs
-	resp, err := handler.HandleSubscribeRequest(&ng.NGRequest{
-		CallID: "test-subscribe",
-		FromTag: "caller-tag",
-		ToTag:   "sub-sink",
-		Flags:   []string{"all"},
-	})
-	if err != nil {
-		t.Fatalf("subscribe request failed: %v", err)
-	}
-	if resp.Result != ng.ResultOK {
-		t.Fatalf("subscribe request not OK: %s: %s", resp.Result, resp.ErrorReason)
-	}
-
-	// SRS endpoint (simulated recording sink)
-	sinkConn, sinkPort := listenUDP(t)
 	defer sinkConn.Close()
 
-	// Answer with the SRS's media section (sendrecv is what SRS sends)
-	answerSDP := fmt.Sprintf(
-		"v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio %d RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n",
-		sinkPort,
-	)
-
-	resp2, err := handler.HandleSubscribeAnswer(&ng.NGRequest{
-		CallID: "test-subscribe",
-		ToTag:  "sub-sink",
-		SDP:    answerSDP,
-	})
-	if err != nil {
-		t.Fatalf("subscribe answer failed: %v", err)
-	}
-	if resp2.Result != ng.ResultOK {
-		t.Fatalf("subscribe answer not OK: %s: %s", resp2.Result, resp2.ErrorReason)
-	}
-
-	session := registry.GetSessionByCallID("test-subscribe")[0]
-	session.Lock()
-	sub := session.Subscriptions["sub-sink"]
-	session.Unlock()
-	if sub == nil {
-		t.Fatal("subscription disappeared after answer")
-	}
 	if sub.SinkIP == nil {
 		t.Error("sink IP not set")
 	}
@@ -187,6 +205,7 @@ func TestSubscribeAnswerForwardsMediaToSink(t *testing.T) {
 	// (per the corrected signaling flow). The relay forwards it to the
 	// caller's peer; the subscription listener fires with the actual sender
 	// and forwards the same payload to the sink.
+	session := registry.GetSessionByCallID("test-subscribe")[0]
 	session.Lock()
 	callerLegPort := session.CallerLeg.LocalPort
 	session.Unlock()
@@ -217,20 +236,10 @@ func TestSubscribeAnswerRejectsMissingCodecs(t *testing.T) {
 
 	handler := NewSubscriptionHandler(registry, config)
 
-	resp, err := handler.HandleSubscribeRequest(&ng.NGRequest{
-		CallID: "test-subscribe",
-		ToTag:  "sub-reject",
-		Flags:   []string{"all"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resp.Result != ng.ResultOK {
-		t.Fatalf("subscribe request failed: %s", resp.Result)
-	}
-
 	// Answer SDP that does not include the PCMU codec (payload 0)
 	badAnswer := "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 5000 RTP/AVP 8\r\na=rtpmap:8 PCMA/8000\r\na=sendrecv\r\n"
+
+	subscribeToAll(t, handler, "sub-reject")
 
 	resp2, err := handler.HandleSubscribeAnswer(&ng.NGRequest{
 		CallID: "test-subscribe",
@@ -246,41 +255,9 @@ func TestSubscribeAnswerRejectsMissingCodecs(t *testing.T) {
 }
 
 func TestUnsubscribeStopsForwarding(t *testing.T) {
-	registry, config := startSubscribeFlow(t)
+	registry, handler, sinkConn, _, _ := subscribeToSink(t, "sub-stop")
 	defer registry.Stop()
-
-	handler := NewSubscriptionHandler(registry, config)
-
-	resp, err := handler.HandleSubscribeRequest(&ng.NGRequest{
-		CallID: "test-subscribe",
-		ToTag:  "sub-stop",
-		Flags:   []string{"all"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resp.Result != ng.ResultOK {
-		t.Fatalf("subscribe request failed: %s", resp.Result)
-	}
-
-	sinkConn, sinkPort := listenUDP(t)
 	defer sinkConn.Close()
-
-	answerSDP := fmt.Sprintf(
-		"v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio %d RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n",
-		sinkPort,
-	)
-	resp2, err := handler.HandleSubscribeAnswer(&ng.NGRequest{
-		CallID: "test-subscribe",
-		ToTag:  "sub-stop",
-		SDP:    answerSDP,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resp2.Result != ng.ResultOK {
-		t.Fatalf("subscribe answer failed: %s", resp2.Result)
-	}
 
 	// Stop — forwarding should halt; no more packets should arrive.
 	resp3, err := handler.HandleUnsubscribe(&ng.NGRequest{

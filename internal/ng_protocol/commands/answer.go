@@ -201,12 +201,28 @@ func (h *AnswerHandler) processAnswerSDP(session *internal.MediaSession, sdp str
 		maxPort = h.config.Sessions.MaxPort
 	}
 
-	// Allocate media ports on the bind address
-	rtpPort, rtcpPort, rtpConn, rtcpConn, err := h.sessionRegistry.AllocateMediaPorts(bindIP, minPort, maxPort)
-	if err != nil {
-		return "", nil, fmt.Errorf("failed to allocate media ports: %w", err)
+	// Reuse existing callee-leg sockets on re-INVITE so ports stay stable.
+	var rtpPort, rtcpPort int
+	var rtpConn, rtcpConn *net.UDPConn
+	portsReused := false
+
+	session.RLock()
+	cl := session.CalleeLeg
+	session.RUnlock()
+	if cl != nil && cl.Conn != nil && cl.RTCPConn != nil {
+		rtpPort = cl.LocalPort
+		rtcpPort = cl.LocalRTCPPort
+		rtpConn = cl.Conn
+		rtcpConn = cl.RTCPConn
+		portsReused = true
+	} else {
+		var allocErr error
+		rtpPort, rtcpPort, rtpConn, rtcpConn, allocErr = h.sessionRegistry.AllocateMediaPorts(bindIP, minPort, maxPort)
+		if allocErr != nil {
+			return "", nil, fmt.Errorf("failed to allocate media ports: %w", allocErr)
+		}
 	}
-	portsCleanedUp := false
+	portsCleanedUp := portsReused
 	defer func() {
 		if !portsCleanedUp {
 			rtpConn.Close()
@@ -275,7 +291,7 @@ func (h *AnswerHandler) processAnswerSDP(session *internal.MediaSession, sdp str
 	var ourSDESKey string
 	if calleeLeg.SRTPParams != nil && !calleeLeg.SRTPParams.DTLS && parsedSDP.HasSRTP && !flags.SDESOff {
 		ourSDESKey = internal.GenerateSDESKeyPair()
-		crypto, cryptoErr := internal.NewLegCrypto(parsedSDP.CryptoKey, ourSDESKey)
+		crypto, cryptoErr := internal.NewLegCrypto(ourSDESKey)
 		if cryptoErr != nil {
 			log.Printf("Warning: failed to create SRTP crypto for callee: %v", cryptoErr)
 		} else {

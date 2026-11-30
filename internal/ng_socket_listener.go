@@ -24,6 +24,13 @@ type cachedReply struct {
 	expiresAt time.Time
 }
 
+// inFlightEntry lets retransmits arriving while a handler is running wait
+// for the first handler to finish rather than executing a second time.
+type inFlightEntry struct {
+	done chan struct{} // closed when resp is populated
+	resp []byte
+}
+
 // NGSocketListener metrics
 var (
 	ngMessagesReceived = promauto.NewCounter(
@@ -64,7 +71,6 @@ type NGSocketListener struct {
 	sessionRegistry *SessionRegistry
 	handlers        map[string]NGCommandHandler
 	siprecRecorder  *SIPRECRecorder
-	hepExporter     *HEPExporter
 
 	// Socket connections
 	unixListener net.Listener
@@ -72,6 +78,8 @@ type NGSocketListener struct {
 
 	// Reply cache: cookie → *cachedReply (retransmit deduplication)
 	replyCache sync.Map
+	// In-flight: cookie → *inFlightEntry — retransmits wait for the first handler
+	inFlight sync.Map
 
 	// State management
 	ctx        context.Context
@@ -193,13 +201,7 @@ func (l *NGSocketListener) SetSIPRECRecorder(recorder *SIPRECRecorder) {
 	l.siprecRecorder = recorder
 }
 
-// SetHEPExporter wires a HEP/Homer exporter so inbound ng datagrams are
-// forwarded to Homer as SIP captures.
-func (l *NGSocketListener) SetHEPExporter(exporter *HEPExporter) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.hepExporter = exporter
-}
+
 
 // Start starts the NG socket listener
 func (l *NGSocketListener) Start() error {
@@ -431,40 +433,11 @@ func (l *NGSocketListener) udpReadLoop() {
 				}
 			}()
 
-			l.exportSIP(data, addr)
 			response := l.processMessage(data, addr)
 			if _, err := l.udpConn.WriteToUDP(response, addr); err != nil {
 				log.Printf("Error sending UDP response: %v", err)
 			}
 		}(data, addr)
-	}
-}
-
-// exportSIP forwards the raw ng datagram to Homer as a SIP capture.
-func (l *NGSocketListener) exportSIP(data []byte, addr *net.UDPAddr) {
-	l.mu.RLock()
-	exporter := l.hepExporter
-	l.mu.RUnlock()
-	if exporter == nil || addr == nil {
-		return
-	}
-	localIP := net.IPv4zero
-	var localPort int
-	if l.udpConn != nil {
-		if la, ok := l.udpConn.LocalAddr().(*net.UDPAddr); ok && la != nil {
-			localIP = la.IP
-			localPort = la.Port
-		}
-	}
-	if localPort == 0 {
-		return
-	}
-	cookie := ""
-	if idx := bytes.IndexByte(data, ' '); idx > 0 {
-		cookie = string(data[:idx])
-	}
-	if err := exporter.SendSIP(addr.IP, localIP, uint16(addr.Port), uint16(localPort), data, cookie); err != nil {
-		log.Printf("HEP SIP export failed: %v", err)
 	}
 }
 
@@ -481,6 +454,7 @@ func (l *NGSocketListener) processMessage(data []byte, from *net.UDPAddr) []byte
 	}
 
 	// Check reply cache (retransmit deduplication)
+	var flight *inFlightEntry
 	if cookie != "" {
 		if cached, ok := l.replyCache.Load(cookie); ok {
 			cr := cached.(*cachedReply)
@@ -489,6 +463,28 @@ func (l *NGSocketListener) processMessage(data []byte, from *net.UDPAddr) []byte
 			}
 			l.replyCache.Delete(cookie)
 		}
+
+		// If another goroutine is already handling this cookie, wait for it
+		// instead of executing a second offer that would allocate new ports.
+		entry := &inFlightEntry{done: make(chan struct{})}
+		if existing, loaded := l.inFlight.LoadOrStore(cookie, entry); loaded {
+			prev := existing.(*inFlightEntry)
+			<-prev.done
+			return prev.resp
+		}
+		flight = entry
+		defer func() {
+			l.inFlight.Delete(cookie)
+			close(flight.done)
+		}()
+	}
+
+	// ret publishes the response to any waiting retransmit goroutines.
+	ret := func(resp []byte) []byte {
+		if flight != nil {
+			flight.resp = resp
+		}
+		return resp
 	}
 
 	// Parse the message
@@ -497,7 +493,7 @@ func (l *NGSocketListener) processMessage(data []byte, from *net.UDPAddr) []byte
 		ngParseErrors.Inc()
 		log.Printf("Failed to parse NG message: %v", err)
 		resp, _ := ng.ErrorResponse(cookie, ng.ErrReasonInternal)
-		return resp
+		return ret(resp)
 	}
 
 	// Convert to request
@@ -506,7 +502,7 @@ func (l *NGSocketListener) processMessage(data []byte, from *net.UDPAddr) []byte
 		ngParseErrors.Inc()
 		log.Printf("Failed to convert NG message to request: %v", err)
 		resp, _ := ng.ErrorResponse(msg.Cookie, err.Error())
-		return resp
+		return ret(resp)
 	}
 
 	// Find handler
@@ -516,7 +512,7 @@ func (l *NGSocketListener) processMessage(data []byte, from *net.UDPAddr) []byte
 
 	if !ok {
 		resp, _ := ng.ErrorResponse(req.Cookie, ng.ErrReasonUnsupported)
-		return resp
+		return ret(resp)
 	}
 
 	// Execute handler
@@ -529,7 +525,7 @@ func (l *NGSocketListener) processMessage(data []byte, from *net.UDPAddr) []byte
 	if err != nil {
 		log.Printf("Error handling NG request: %v", err)
 		resp, _ := ng.ErrorResponse(req.Cookie, err.Error())
-		return resp
+		return ret(resp)
 	}
 
 	// Build response
@@ -537,7 +533,7 @@ func (l *NGSocketListener) processMessage(data []byte, from *net.UDPAddr) []byte
 	if err != nil {
 		log.Printf("Error building response: %v", err)
 		resp, _ := ng.ErrorResponse(req.Cookie, ng.ErrReasonInternal)
-		return resp
+		return ret(resp)
 	}
 
 	ngMessagesSent.Inc()
@@ -550,10 +546,9 @@ func (l *NGSocketListener) processMessage(data []byte, from *net.UDPAddr) []byte
 		})
 	}
 
-	// Update active calls metric
 	ng.UpdateActiveCallsMetric(l.sessionRegistry.GetActiveCount())
 
-	return respBytes
+	return ret(respBytes)
 }
 
 // Stop stops the NG socket listener

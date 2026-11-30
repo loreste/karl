@@ -19,10 +19,9 @@ func TestDecodeSDESKey(t *testing.T) {
 }
 
 func TestNewLegCrypto(t *testing.T) {
-	peerKey := GenerateSDESKeyPair()
 	ourKey := GenerateSDESKeyPair()
 
-	lc, err := NewLegCrypto(peerKey, ourKey)
+	lc, err := NewLegCrypto(ourKey)
 	if err != nil {
 		t.Fatalf("NewLegCrypto failed: %v", err)
 	}
@@ -32,10 +31,13 @@ func TestNewLegCrypto(t *testing.T) {
 	if lc.EncryptCtx == nil {
 		t.Error("expected EncryptCtx to be set")
 	}
+	if lc.SRTCPDecryptCtx == nil || lc.SRTCPEncryptCtx == nil {
+		t.Error("expected SRTCP contexts to be set")
+	}
 }
 
 func TestNewLegCrypto_EmptyKeys(t *testing.T) {
-	lc, err := NewLegCrypto("", "")
+	lc, err := NewLegCrypto("")
 	if err != nil {
 		t.Fatalf("NewLegCrypto with empty keys should not error: %v", err)
 	}

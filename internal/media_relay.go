@@ -210,18 +210,20 @@ func (r *MediaRelay) readLoop(src, dst *CallLeg) {
 		silenced := dst.Silenced
 		dstCrypto := dst.Crypto
 		dst.mu.Unlock()
+		src.mu.Lock()
+		srcCrypto := src.Crypto
+		src.mu.Unlock()
 		if blocked {
 			continue
 		}
 
-		src.mu.Lock()
-		srcCrypto := src.Crypto
-		src.mu.Unlock()
-
 		// --- SRTP decryption (incoming from dst's peer) ---
+		// Packets arriving on src's socket were sent by dst's peer, encrypted
+		// with the key Karl advertised for src's modified SDP. Decrypt with
+		// the src leg's DecryptCtx.
 		pkt := buf[:n]
-		if dstCrypto != nil && dstCrypto.DecryptCtx != nil && n >= 12 {
-			decrypted, decErr := dstCrypto.DecryptCtx.DecryptRTP(cryptoBuf[:0], pkt, nil)
+		if srcCrypto != nil && srcCrypto.DecryptCtx != nil && n >= 12 {
+			decrypted, decErr := srcCrypto.DecryptCtx.DecryptRTP(cryptoBuf[:0], pkt, nil)
 			if decErr != nil {
 				continue
 			}
@@ -237,10 +239,14 @@ func (r *MediaRelay) readLoop(src, dst *CallLeg) {
 		}
 
 		// --- SRTP encryption (outgoing to src's peer) ---
-		if srcCrypto != nil && srcCrypto.EncryptCtx != nil && n >= 12 {
+		// Karl re-encrypts forwarding packets with the key the receiver
+		// advertises in Karl's modified answer SDP (i.e. the receiver side's
+		// SDP). The receiver's side is the dst leg: dstCrypto is the context
+		// used for forwarding here.
+		if dstCrypto != nil && dstCrypto.EncryptCtx != nil && n >= 12 {
 			var hdr rtp.Header
 			if _, parseErr := hdr.Unmarshal(pkt[:n]); parseErr == nil {
-				encrypted, encErr := srcCrypto.EncryptCtx.EncryptRTP(cryptoBuf[:0], pkt[:n], &hdr)
+				encrypted, encErr := dstCrypto.EncryptCtx.EncryptRTP(cryptoBuf[:0], pkt[:n], &hdr)
 				if encErr == nil {
 					pkt = encrypted
 					n = len(encrypted)
@@ -258,9 +264,7 @@ func (r *MediaRelay) readLoop(src, dst *CallLeg) {
 		}
 
 		fwdAddr := &net.UDPAddr{IP: fwdIP, Port: fwdPort}
-
-		_, writeErr := dst.Conn.WriteToUDP(pkt[:n], fwdAddr)
-		if writeErr != nil {
+		if _, writeErr := dst.Conn.WriteToUDP(pkt[:n], fwdAddr); writeErr != nil {
 			atomic.AddUint32(&dst.PacketsLost, 1)
 			continue
 		}
@@ -335,18 +339,21 @@ func (r *MediaRelay) rtcpReadLoop(src, dst *CallLeg) {
 		srcCrypto := src.Crypto
 		src.mu.Unlock()
 
-		// SRTCP decryption (from dst's peer)
-		if dstCrypto != nil && dstCrypto.SRTCPDecryptCtx != nil && n >= 8 {
-			decrypted, decErr := dstCrypto.SRTCPDecryptCtx.DecryptRTCP(cryptoBuf[:0], pkt, nil)
+		// SRTCP decryption (from dst's peer) — packets on src's RTCP socket were
+		// sent by dst's peer encrypted with the key Karl advertised for src's
+		// modified SDP.
+		if srcCrypto != nil && srcCrypto.SRTCPDecryptCtx != nil && n >= 8 {
+			decrypted, decErr := srcCrypto.SRTCPDecryptCtx.DecryptRTCP(cryptoBuf[:0], pkt, nil)
 			if decErr == nil {
 				pkt = decrypted
 				n = len(decrypted)
 			}
 		}
 
-		// SRTCP encryption (to src's peer)
-		if srcCrypto != nil && srcCrypto.SRTCPEncryptCtx != nil && n >= 8 {
-			encrypted, encErr := srcCrypto.SRTCPEncryptCtx.EncryptRTCP(cryptoBuf[:0], pkt[:n], nil)
+		// SRTCP encryption (to src's peer) — re-encrypt with the key Karl
+		// advertised for dst's modified SDP.
+		if dstCrypto != nil && dstCrypto.SRTCPEncryptCtx != nil && n >= 8 {
+			encrypted, encErr := dstCrypto.SRTCPEncryptCtx.EncryptRTCP(cryptoBuf[:0], pkt[:n], nil)
 			if encErr == nil {
 				pkt = encrypted
 				n = len(encrypted)

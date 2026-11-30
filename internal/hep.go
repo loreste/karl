@@ -82,11 +82,6 @@ func (h *HEPExporter) ensureConnected() error {
 	return h.connect()
 }
 
-// SendSIP sends a SIP message as HEPv3.
-func (h *HEPExporter) SendSIP(srcIP, dstIP net.IP, srcPort, dstPort uint16, payload []byte, correlationID string) error {
-	return h.send(srcIP, dstIP, srcPort, dstPort, hepProtoSIP, payload, correlationID)
-}
-
 // SendRTCP sends an RTCP report as HEPv3.
 func (h *HEPExporter) SendRTCP(srcIP, dstIP net.IP, srcPort, dstPort uint16, payload []byte, correlationID string) error {
 	return h.send(srcIP, dstIP, srcPort, dstPort, hepProtoRTCP, payload, correlationID)
